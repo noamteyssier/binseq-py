@@ -20,7 +20,7 @@ Sequence features:
 - `scan_features` computes window features during the CBQ scan.
 - `grep` matches literal, regex or fuzzy IUPAC patterns across segments.
 - `match_patterns` returns the matching pattern IDs for each record.
-- `count_patterns` and `count_patterns_streaming` count records per literal.
+- `count_patterns` returns a lazy table of per-pattern record counts.
 
 Writing:
 
@@ -296,7 +296,6 @@ from ._features import scan_features
 from ._grep import (
     _push_literals,
     count_patterns,
-    count_patterns_streaming,
     grep,
     match_patterns,
 )
@@ -321,7 +320,6 @@ __all__ = [
     "grep",
     "match_patterns",
     "count_patterns",
-    "count_patterns_streaming",
     "Segment",
     "Feature",
 ]

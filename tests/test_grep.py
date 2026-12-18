@@ -5,7 +5,6 @@ import pytest
 
 from binseq import (
     count_patterns,
-    count_patterns_streaming,
     grep,
     match_patterns,
     scan_cbq,
@@ -220,15 +219,12 @@ def test_count_patterns_cbq(engine):
     patterns = ["CGGT", "ACGC", "CGGTATTG"]
     # bqtools grep -x -P tests/data/subset.cbq CGGT ACGC CGGTATTG
     expected = [("CGGT", 24395), ("ACGC", 24227), ("CGGTATTG", 16)]
-    query = reads.select(count_patterns(targets, patterns))
+    query = reads.pipe(count_patterns, targets, patterns)
     assert query.collect(engine=engine).rows() == expected
-    assert (
-        count_patterns_streaming(reads, targets, patterns, batch_size=5000).rows()
-        == expected
-    )
 
 
-def test_count_library():
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_count_library(engine):
     df = pl.DataFrame(
         {
             "x": ["xAAAA", "xA", None, "xAA", "x.", "xAA"],
@@ -240,23 +236,22 @@ def test_count_library():
     targets = [pl.col("x").str.slice(1), "y"]
     patterns = pl.Series(["AA", "AAA", "AA", ".", "a", "AAAAA"])
     names = pl.Series(list("abcdef"))
-    selection = count_patterns(targets, patterns, names=names)
-    result = reads.select(selection).collect()
+    query = reads.pipe(count_patterns, targets, patterns, names=names)
+    result = query.collect(engine=engine)
     assert result.schema == {
         "name": pl.String,
         "pattern": pl.String,
         "count": pl.UInt64,
     }
     assert result.rows() == list(zip(names, patterns, [3, 2, 3, 1, 0, 0]))
-    for size in (1, 2, 100):
-        assert count_patterns_streaming(
-            reads, targets, patterns, names=names, batch_size=size
-        ).equals(result)
-    empty = df.clear().select(selection)
-    assert empty["count"].to_list() == [0] * len(patterns)
-    assert count_patterns_streaming(
-        df.clear().lazy(), targets, patterns, names=names
-    ).equals(empty)
+    assert query.filter(pl.col("count") > 1).select("name").collect(engine=engine)[
+        "name"
+    ].to_list() == list("abc")
+    empty = count_patterns(df.clear().lazy(), targets, patterns, names=names)
+    assert empty.collect(engine=engine)["count"].to_list() == [0] * len(patterns)
+    assert reads.pipe(count_patterns, "x", "missing", names="absent").collect(
+        engine=engine
+    ).rows() == [("absent", "missing", 0)]
 
 
 @pytest.mark.parametrize(
@@ -271,47 +266,22 @@ def test_count_library():
 )
 def test_invalid_library(patterns, names, error):
     with pytest.raises(error):
-        count_patterns("x", patterns, names=names)
+        count_patterns(pl.LazyFrame({"x": ["A"]}), "x", patterns, names=names)
 
 
-def test_count_path_direct(monkeypatch):
-    import binseq
+def test_count_patterns_is_lazy():
+    calls = []
 
-    def unexpected_scan(*args):
-        pytest.fail("Expected native counting without a Polars scan")
+    def trace(df):
+        calls.append(df.height)
+        return df
 
-    monkeypatch.setattr(binseq, "scan_cbq", unexpected_scan)
-    path = Path("tests/data/subset.cbq")
-    result = count_patterns_streaming(
-        path,
-        ["sequence_1", "sequence_2"],
-        ["CGGT", "ACGC", "CGGT", "A" * 200],
-        names=["first", "second", "duplicate", "absent"],
-    )
-    assert result.rows() == [
-        ("first", "CGGT", 24395),
-        ("second", "ACGC", 24227),
-        ("duplicate", "CGGT", 24395),
-        ("absent", "A" * 200, 0),
-    ]
-
-
-def test_count_path_fallback():
-    path = "tests/data/subset.cbq"
-    for target in [pl.col("sequence_1").str.slice(0, 5), "header_1"]:
-        expected = (
-            scan_cbq(path).select(count_patterns(target, ["CGG", "LH"])).collect()
-        )
-        assert count_patterns_streaming(path, target, ["CGG", "LH"]).equals(expected)
-
-
-def test_count_path_errors(tmp_path):
-    with pytest.raises(ValueError, match="invalid UTF-8 in sequence_1 at record 1"):
-        count_patterns_streaming("tests/data/invalid-utf8.cbq", "sequence_1", "AA")
-    with pytest.raises(ValueError, match="Unknown CBQ column"):
-        count_patterns_streaming("tests/data/subset.cbq", "sequence_3", "AA")
-    with pytest.raises(FileNotFoundError):
-        count_patterns_streaming(tmp_path / "missing.cbq", "sequence_1", "AA")
+    reads = pl.LazyFrame({"seq": ["AA", "CC"]}).map_batches(trace)
+    query = reads.pipe(count_patterns, "seq", ["A", "C"])
+    assert query.collect_schema() == {"pattern": pl.String, "count": pl.UInt64}
+    assert not calls
+    assert query.collect().rows() == [("A", 1), ("C", 1)]
+    assert calls == [2]
 
 
 def test_match_pattern_ids():
@@ -368,5 +338,5 @@ def test_match_pattern_grouping(engine):
     assert result["label"].to_list() == ["first", "second", "missing"]
     assert (
         result["len"].to_list()
-        == reads.select(count_patterns(targets, patterns)).collect()["count"].to_list()
+        == reads.pipe(count_patterns, targets, patterns).collect()["count"].to_list()
     )

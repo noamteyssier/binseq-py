@@ -1,6 +1,5 @@
 from collections.abc import Sequence
 from functools import lru_cache, partial
-from pathlib import Path
 from typing import Literal
 
 import polars as pl
@@ -192,14 +191,8 @@ _Targets = str | pl.Expr | Sequence[str | pl.Expr]
 _Strings = str | Sequence[str] | pl.Series
 
 
-def _exact_targets(sequence, patterns):
-    targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
-    if not targets:
-        raise ValueError("Provide at least one target")
-    pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)
-    if not all(isinstance(p, str) for p in pats):
-        raise TypeError("Patterns must be strings")
-    return targets, (pats, "count", 0, False, None)
+def _strings(values: _Strings) -> tuple[str, ...]:
+    return (values,) if isinstance(values, str) else tuple(values)
 
 
 class _MatchIds:
@@ -248,103 +241,66 @@ def match_patterns(sequence: _Targets, patterns: _Strings) -> pl.Expr:
         >>> df.select(match_patterns("seq", ["AA", "A", "AA"])).to_series().to_list()
         [[0, 1, 2], [1], []]
     """
-    targets, spec = _exact_targets(sequence, patterns)
+    targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
+    if not targets:
+        raise ValueError("Provide at least one target")
+    pats = _strings(patterns)
+    if not all(isinstance(p, str) for p in pats):
+        raise TypeError("Patterns must be strings")
+    spec = (pats, "ids", 0, False, None)
     return pl.map_batches(
         targets, _MatchIds(spec), return_dtype=pl.List(pl.UInt32), is_elementwise=True
     ).alias("pattern_id")
 
 
-def _library(sequence, patterns, names):
-    targets, spec = _exact_targets(sequence, patterns)
-    pats = spec[0]
+def count_patterns(
+    reads: pl.LazyFrame,
+    sequence: _Targets,
+    patterns: _Strings,
+    *,
+    names: _Strings | None = None,
+) -> pl.LazyFrame:
+    """Count matching records per literal in a lazy Polars query.
+
+    Use directly or with `LazyFrame.pipe`. Each record contributes at most
+    once per pattern across all targets, following `match_patterns` semantics.
+    Duplicate and unmatched library entries are retained in input order.
+
+    Args:
+        reads: Input LazyFrame, optionally filtered or transformed.
+        sequence: One or more String or Binary columns or expressions.
+        patterns: Nonempty case-sensitive literal strings in library order.
+        names: Optional string labels aligned with the patterns.
+
+    Returns:
+        A LazyFrame with optional `name`, `pattern` and UInt64 `count` columns.
+
+    Example:
+        >>> reads = pl.LazyFrame({"seq": ["AAA", "AC"]})
+        >>> query = reads.pipe(count_patterns, "seq", ["AA", "A", "G"])
+        >>> query.collect(engine="streaming").rows()
+        [('AA', 1), ('A', 2), ('G', 0)]
+    """
+    pats = _strings(patterns)
+    matches = match_patterns(sequence, pats)
     labels = {}
     if names is not None:
-        ids = [names] if isinstance(names, str) else list(names)
+        ids = _strings(names)
         if len(ids) != len(pats):
             raise ValueError("Provide one name per pattern")
         if not all(isinstance(n, str) for n in ids):
             raise TypeError("Names must be strings")
         labels["name"] = ids
-    _compile(*spec)
-    return targets, spec, pl.DataFrame({**labels, "pattern": pats})
 
-
-def _counts(series, *, spec):
-    values = _compile(*spec).count_records(_buffers(series), len(series[0]))
-    return pl.Series("count", values, dtype=pl.UInt64)
-
-
-def count_patterns(
-    sequence: _Targets, patterns: _Strings, *, names: _Strings | None = None
-) -> list[pl.Expr]:
-    """Build a Polars selection with one row per case-sensitive literal.
-
-    Pass the result directly to `select`. Each input row contributes at most
-    once per pattern across all targets. Matches can overlap but cannot span
-    columns. Null targets are skipped. Duplicate patterns and zero counts
-    are retained in input order.
-
-    Args:
-        sequence: One or more String or Binary columns or expressions.
-        patterns: Nonempty literal strings, including a Polars Series.
-        names: Optional string labels aligned with the patterns.
-
-    Returns:
-        Expressions for optional `name`, `pattern` and UInt64 `count`.
-        Polars may materialize the target columns for this aggregation.
-        Use `count_patterns_streaming` for large scans.
-
-    Example:
-        >>> df = pl.DataFrame({"seq": ["AAA", "AC"]})
-        >>> df.select(count_patterns("seq", ["AA", "A", "G"])).rows()
-        [('AA', 1), ('A', 2), ('G', 0)]
-    """
-    targets, spec, library = _library(sequence, patterns, names)
-    counts = pl.map_batches(
-        targets, partial(_counts, spec=spec), return_dtype=pl.UInt64
+    library = pl.LazyFrame({**labels, "pattern": pats}).with_row_index("pattern_id")
+    # Sum UInt64 weights so counts are independent of the Polars index width.
+    counts = (
+        reads.select(matches)
+        .explode("pattern_id", empty_as_null=False)
+        .with_columns(pl.lit(1, dtype=pl.UInt64).alias("count"))
+        .group_by("pattern_id")
+        .agg(pl.col("count").sum())
     )
-    return [*(pl.lit(s) for s in library.get_columns()), counts.alias("count")]
-
-
-def count_patterns_streaming(
-    reads: pl.LazyFrame | str | Path,
-    sequence: _Targets,
-    patterns: _Strings,
-    *,
-    names: _Strings | None = None,
-    batch_size: int = 262144,
-) -> pl.DataFrame:
-    """Count records in a CBQ file or LazyFrame, returning a `count_patterns` table.
-
-    With a CBQ path and sequence column names, Rust counts directly from
-    memory-mapped blocks in parallel. Keep the file unchanged during the scan.
-    Expressions, other columns and LazyFrames use Polars batches. Each worker
-    keeps counters proportional to the library size. Upstream operations
-    such as sorting may require additional memory.
-
-    Args:
-        reads: Local CBQ path or LazyFrame to consume, such as a filtered `scan_cbq`.
-        sequence: One or more String or Binary columns or expressions.
-        patterns: Nonempty case-sensitive literal strings.
-        names: Optional string labels aligned with the patterns.
-        batch_size: Requested rows per Polars batch. Native scans use CBQ blocks.
-    """
-    if batch_size <= 0:
-        raise ValueError("batch_size must be positive")
-    targets, spec, library = _library(sequence, patterns, names)
-    if isinstance(reads, (str, Path)):
-        from . import scan_cbq
-
-        if all(isinstance(t, str) and t.startswith("sequence_") for t in targets):
-            values = _compile(*spec).count_cbq(reads, targets)
-            if values is not None:
-                return library.with_columns(pl.Series("count", values, dtype=pl.UInt64))
-        reads = scan_cbq(reads)
-    projected = reads.select(
-        (pl.col(t) if isinstance(t, str) else t).alias(str(i))
-        for i, t in enumerate(targets)
-    )
-    counts = pl.Series("count", [0] * library.height, dtype=pl.UInt64)
-    for batch in projected.collect_batches(chunk_size=batch_size, engine="streaming"):
-        counts = counts + _counts(batch.get_columns(), spec=spec)
-    return library.with_columns(counts)
+    return library.join(
+        counts, on="pattern_id", how="left", maintain_order="left"
+    ).select(*labels, "pattern", pl.col("count").fill_null(0))

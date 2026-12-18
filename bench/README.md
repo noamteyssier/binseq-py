@@ -148,9 +148,8 @@ The benefit depends on how many blocks the selection touches.
 ## Exact pattern counts
 
 Run `python bench/patterns.py reads.cbq patterns.txt` with an indexed CBQ
-file and one unique literal per line. The benchmark compares direct CBQ
-counting, LazyFrame streaming, `match_patterns` with a Polars group-by and
-library join, and `bqtools grep -x -P` on R1. It checks
+file and one unique literal per line. The benchmark compares the streaming
+`count_patterns` query with `bqtools grep -x -P` on R1. It checks
 every pattern and count, rotates execution order and reports medians over
 five fresh processes after one warmup. Wall time includes startup, reading
 patterns and writing TSV. Set `THREADS` (default 4) and `BQTOOLS` to override

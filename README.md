@@ -40,31 +40,21 @@ print(
 
 ## Count records per pattern
 
-For a full-file count, pass a CBQ path and sequence column names directly
-to `count_patterns_streaming`. Rust searches decoded blocks in parallel
-without creating intermediate Polars columns. Keep the file unchanged
-while counting. Pass a filtered LazyFrame or a target expression to use
-Polars batches instead. Both paths search case-sensitive literals together
-using Aho-Corasick. As with `bqtools grep -x -P`, a pattern counts once per
-record even if it appears repeatedly or in both mates. Different patterns
-can overlap. Results preserve library order, duplicates and zero counts.
+Use `count_patterns` with `LazyFrame.pipe` to get one row per library entry.
+The query stays lazy, so you can filter records before counting and transform
+the result before collecting. Matching is literal and case-sensitive. As with
+`bqtools grep -x -P`, repeated hits in the same record count once per pattern
+across both mates. Duplicate entries and zero counts stay in library order.
 
 ```python
 library = pl.DataFrame({"id": ["p1", "p2"], "sequence": ["CGGT", "ACGC"]})
 targets = ["sequence_1", "sequence_2"]
-counts = binseq.count_patterns_streaming(
-    "tests/data/subset.cbq", targets, library["sequence"], names=library["id"]
+counts = (
+    reads.filter(binseq.grep("sequence_1", "^CGG"))
+    .pipe(binseq.count_patterns, targets, library["sequence"], names=library["id"])
+    .collect(engine="streaming")
 )
 print(counts)  # name, pattern, count
-```
-
-For inputs that fit in memory, pass `count_patterns` directly to `select`.
-The selection can materialize all target columns even with the streaming
-engine. Both APIs accept expressions and optional string names.
-
-```python
-query = reads.select(binseq.count_patterns(targets, library["sequence"]))
-assert query.collect().equals(counts.drop("name"))
 ```
 
 ## Group matches and join library metadata
