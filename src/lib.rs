@@ -179,7 +179,13 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn inspect(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
     use binseq::cbq::MmapReader;
     use pyo3::types::PyDict;
-    let reader = MmapReader::new(path).map_err(invalid)?;
+    // Open first so a missing file raises FileNotFoundError, like `scan_cbq`.
+    File::open(&path)?;
+    // No block is decoded, so the block-size cap (a decode-memory bound) does not apply.
+    // ponytail: mmap, so a file truncated mid-inspect can SIGBUS; binseq has no public
+    // `Read + Seek` index loader (`IndexHeader::decode` is crate-private). Don't modify
+    // the file while inspecting it.
+    let reader = MmapReader::with_max_block_size(path, u64::MAX).map_err(invalid)?;
     let header = reader.header();
     let info = PyDict::new(py);
     info.set_item("version", header.version)?;

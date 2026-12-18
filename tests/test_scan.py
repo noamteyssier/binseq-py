@@ -124,3 +124,16 @@ def test_inspect_requires_index(tmp_path):
     path.write_bytes(CBQ.read_bytes()[:-10])
     with pytest.raises(OSError):
         binseq.inspect_cbq(path)
+
+
+def test_inspect_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        binseq.inspect_cbq(tmp_path / "missing.cbq")
+
+
+def test_inspect_ignores_block_size_cap(tmp_path):
+    data = bytearray(CBQ.read_bytes())
+    data[24:32] = (1 << 62).to_bytes(8, "little")  # header block_size
+    path = tmp_path / "huge_block.cbq"
+    path.write_bytes(data)
+    assert binseq.inspect_cbq(path).num_records == 24893
