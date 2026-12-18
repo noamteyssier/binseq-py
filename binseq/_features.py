@@ -8,7 +8,7 @@ import pyarrow as pa
 from polars.io.plugins import register_io_source
 
 from ._expr import Feature, _integer
-from ._native import FeatureScan, Scan
+from ._native import FeatureScan, OrderedScan, Scan
 
 
 def _spec(feature: Feature):
@@ -21,20 +21,40 @@ def _array(dtype, size, valid, data):
     return pa.Array.from_buffers(dtype, size, [mask, pa.py_buffer(data)])
 
 
+def _batches(args, blocks, threads, limit):
+    if threads > 1 and blocks > 1 and limit is None:
+        reader = OrderedScan(*args, threads)
+        while (batches := reader.next_batches(blocks)) is not None:
+            yield from batches
+        return
+
+    reader = FeatureScan(*args)
+    while limit is None or limit > 0:
+        batch = reader.next_batch(blocks, limit)
+        if batch is None:
+            break
+        if limit is not None:
+            limit -= batch[0]
+        yield batch
+
+
 def scan_features(
     path: str | Path,
     features: Mapping[str, Feature],
     *,
     where: Feature | None = None,
     batch_blocks: int = 8,
+    threads: int = 1,
 ) -> pl.LazyFrame:
     """Scan record_id and named features, optionally keeping literal hits only.
 
     The native predicate runs before any Polars filters or limits. Only projected
     features and the predicate are evaluated. Each batch covers at most
-    batch_blocks CBQ blocks, stopping earlier at a block boundary after 8192 rows.
+    batch_blocks CBQ blocks. Set threads > 1 for bounded ordered indexed
+    decoding. Pushed limits and one-block batches use the sequential reader.
     """
     _integer("batch_blocks", batch_blocks, 1)
+    _integer("threads", threads, 1)
     path = Path(path).absolute()
     fields = dict(Scan(path).schema())
     if not isinstance(features, Mapping):
@@ -68,21 +88,15 @@ def scan_features(
         outputs = list(
             dict.fromkeys(features[name] for name in names if name != "record_id")
         )
-        reader = FeatureScan(
+        args = (
             path,
             [_spec(f) for f in outputs],
             _spec(where) if where is not None else None,
             ids,
         )
-        while n_rows is None or n_rows > 0:
-            batch = reader.next_batch(batch_blocks, n_rows)
-            if batch is None:
-                break
-            size, indices, columns = batch
+        for size, indices, columns in _batches(args, batch_blocks, threads, n_rows):
             if not size:
                 continue
-            if n_rows is not None:
-                n_rows -= size
             arrays = {}
             for feature, (valid, data) in zip(outputs, columns, strict=True):
                 dtype = pa.float64() if feature.literal is None else pa.bool_()

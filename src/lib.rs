@@ -174,6 +174,7 @@ impl Scan {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write::write, module)?)?;
     module.add_class::<features::FeatureScan>()?;
+    module.add_class::<features::OrderedScan>()?;
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_class::<Scan>()
