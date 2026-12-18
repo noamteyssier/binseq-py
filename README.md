@@ -1,6 +1,6 @@
 # BINSEQ for Polars
 
-Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (currently `dev-0.12.0`) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
+Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (`dev-0.12.0` at `a688d97` or later) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
 
 These experimental Python bindings read and write local CBQ files. Build from the repository
 checkout with Rust and Python 3.11+ installed.
@@ -55,6 +55,27 @@ execution opens a new reader. `read_cbq` eagerly collects the entire file.
 `gc_fraction` builds a Polars expression and accepts a column name or expression.
 It counts G and C case-insensitively, includes ambiguous bases in the denominator,
 and returns null for an empty read. The example averages per-read fractions.
+
+## Fetch records by ID
+
+Use `fetch_cbq` for a sparse selection from one unchanged local file.
+The result is an eager DataFrame in request order, including duplicates.
+Omit `columns` to retrieve all fields.
+
+```python
+import binseq
+
+rows = binseq.fetch_cbq(
+    "tests/data/subset.cbq", [20000, 7, 20000], columns=["record_id", "sequence_1"]
+)
+assert rows["record_id"].to_list() == [20000, 7, 20000]
+```
+
+IDs are zero-based ordinals. Rewriting a file regenerates them, so keep the
+source revision with saved selections. Out-of-range IDs raise `IndexError`.
+The reader decodes each selected block once and skips unrequested attributes
+except for decoding dependencies. Scattered IDs can touch every block.
+Use `scan_cbq` for dense queries or to stream results.
 
 ## Schema
 
