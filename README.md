@@ -120,3 +120,19 @@ index. Use `info.version`, `info.num_segments`, `info.num_records`,
 `info.num_blocks`, `info.has_headers`, `info.has_qualities`, `info.has_flags`
 and `info.metadata` without decoding records. Inspection requires an intact
 index. It cannot detect corruption inside compressed record data.
+
+## CBQ output schema
+
+Supply 1–255 contiguous String columns `sequence_1` through `sequence_N`.
+Optional Binary `header_N` and `quality_N` groups must each cover all segments
+when present. Use UInt64 `flag` and Binary `tags` for record attributes.
+Empty tag bytes mean no tags. Omitted headers, qualities and flags stay
+absent. The reader always exposes a tags column. Nulls are rejected.
+Select the desired columns explicitly after analysis since extra columns
+are rejected. UInt64 `record_id` and UInt32 `length_N` are accepted but
+regenerated from output order and edited sequences.
+
+Metadata is an explicit string mapping. Copy `inspect_cbq(path).metadata`
+and remove stale statistics after filtering. Update zero-based labels
+such as `segment.0` when selecting or reordering segments. Numeric labels
+outside the output segment range are rejected.

@@ -1,0 +1,81 @@
+"""Shared schema and Arrow conversion for CBQ writers."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import polars as pl
+import pyarrow as pa
+
+
+@dataclass(frozen=True)
+class Layout:
+    segments: int
+    headers: bool
+    qualities: bool
+    flags: bool
+    tags: bool
+
+
+def layout(schema: pl.Schema) -> Layout:
+    count = sum(name.startswith("sequence_") for name in schema)
+    if not 1 <= count <= 255:
+        raise ValueError("expected sequence_1 through sequence_N (1–255 segments)")
+    expected = {"flag": pl.UInt64, "tags": pl.Binary, "record_id": pl.UInt64}
+    headers = any(name.startswith("header_") for name in schema)
+    qualities = any(name.startswith("quality_") for name in schema)
+    for i in range(1, count + 1):
+        expected[f"length_{i}"] = pl.UInt32
+        required = {f"sequence_{i}": pl.String}
+        if headers:
+            required[f"header_{i}"] = pl.Binary
+        if qualities:
+            required[f"quality_{i}"] = pl.Binary
+        for name in required:
+            if name not in schema:
+                raise ValueError(f"missing CBQ column {name}")
+        expected.update(required)
+    for name, dtype in schema.items():
+        if name not in expected:
+            raise ValueError(f"unknown CBQ column {name}")
+        if dtype != expected[name]:
+            raise TypeError(f"{name} must be {expected[name]}, got {dtype}")
+    return Layout(count, headers, qualities, "flag" in schema, "tags" in schema)
+
+
+def metadata_items(metadata: Mapping[str, str] | None, segments: int):
+    if metadata is None:
+        return []
+    if not isinstance(metadata, Mapping):
+        raise TypeError("metadata must be a string mapping")
+    items = list(metadata.items())
+    for key, value in items:
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError("metadata keys and values must be strings")
+        index = key.removeprefix("segment.")
+        if key.startswith("segment.") and index.isdecimal() and int(index) >= segments:
+            raise ValueError(f"{key} exceeds the {segments} output segments")
+    return items
+
+
+def buffers(frame: pl.DataFrame, start: int):
+    """Copy only the selected Arrow ranges, including for sliced arrays."""
+    columns = {}
+    for column in frame:
+        name = column.name
+        if column.null_count():
+            row = start + column.is_null().arg_max()
+            raise ValueError(f"{name} contains null at row {row}")
+        if name == "record_id" or name.startswith("length_"):
+            continue
+        array = column.to_arrow()
+        if (
+            array.offset
+            or len(array.buffers()[1]) != (len(array) + (name != "flag")) * 8
+        ):
+            array = pa.concat_arrays([array])
+        if name == "flag":
+            columns[name] = (b"", bytes(array.buffers()[1]))
+        else:
+            _, offsets, data = array.buffers()
+            columns[name] = (bytes(offsets), bytes(data))
+    return columns
