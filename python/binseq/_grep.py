@@ -42,11 +42,38 @@ def grep(
     max_n_frac: float | None = None,
     rc: bool = False,
 ) -> pl.Expr:
-    """Match patterns across one or more columns, returning a boolean expression.
+    """Match a set of patterns in one or more columns.
 
-    Each pattern can hit a different segment. Null and empty segments are skipped.
-    By default uppercase ACGT patterns are literal, other patterns are regexes,
-    and setting max_edits selects Sassy IUPAC edit-distance matching.
+    Each pattern can hit a different target. A match cannot cross targets,
+    and null or empty targets are skipped. Results indicate presence only,
+    without positions or counts. Up to 32 compiled pattern sets are cached.
+
+    Args:
+        sequence: Target column names or expressions, String or Binary.
+        patterns: One or more patterns.
+        how: `"all"` requires every pattern in the row, `"any"` one or more.
+        mode: `"auto"` picks `"fuzzy"` when `max_edits` is set, `"fixed"`
+            (Aho-Corasick) for uppercase ACGT patterns, and `"regex"` (Rust
+            byte regex) otherwise.
+        max_edits: Edit budget for fuzzy IUPAC matching with Sassy. Defaults
+            to 1 in fuzzy mode. Fuzzy patterns must have equal lengths of
+            1–64 bases with fewer edits than bases.
+        inexact: In fuzzy mode, skip zero-cost hits.
+        max_n_frac: In fuzzy mode, Sassy's `max_n_frac` threshold from 0
+            to 1. Defaults to edits divided by pattern length.
+        rc: Reverse complement uppercase ACGT literal patterns first.
+
+    Returns:
+        A Boolean expression with one value per row.
+
+    Raises:
+        ValueError: Invalid patterns or incompatible options.
+        TypeError: A pattern is not a string.
+
+    Example:
+        >>> r1 = grep("sequence_1", "CGGTATTG", max_edits=1)
+        >>> prefix = grep(pl.col("sequence_1").str.slice(0, 12), "^CGG[TA]")
+        >>> either = grep(["sequence_1", "sequence_2"], ["CGGT", "ACGC"], how="any")
     """
     targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
     pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)

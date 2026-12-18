@@ -140,6 +140,7 @@ def benchmark(args):
             text=True,
             stdout=subprocess.PIPE,
         ) as child:
+            assert child.stdout is not None
             ready = child.stdout.readline()
             cold = perf_counter() - start
             result = child.stdout.read()

@@ -1,0 +1,65 @@
+"""Type stubs for the PyO3 extension. Keep in sync with src/."""
+
+from collections.abc import Iterable
+from os import PathLike
+from typing import Any
+
+from ._write import Layout
+
+_Path = str | PathLike[str]
+# (offsets or validity, data)
+_Buffers = tuple[bytes | None, bytes]
+# (segment, offset, length, literal)
+_Spec = tuple[int, int, int | None, str | None]
+# (rows, record_ids, columns)
+_Output = tuple[int, bytes, list[_Buffers]]
+
+class Scan:
+    def __init__(self, path: _Path) -> None: ...
+    def schema(self) -> list[tuple[str, str]]: ...
+    def project(self, names: list[str]) -> None: ...
+    def next_batch(
+        self, limit: int | None = None
+    ) -> tuple[int, list[_Buffers]] | None: ...
+
+class FeatureScan:
+    def __init__(
+        self, path: _Path, specs: list[_Spec], predicate: _Spec | None, ids: bool
+    ) -> None: ...
+    def next_batch(self, blocks: int, limit: int | None = None) -> _Output | None: ...
+
+class OrderedScan:
+    def __init__(
+        self,
+        path: _Path,
+        specs: list[_Spec],
+        predicate: _Spec | None,
+        ids: bool,
+        threads: int,
+    ) -> None: ...
+    def next_batches(self, blocks: int) -> list[_Output] | None: ...
+
+class Matcher:
+    def __init__(
+        self,
+        patterns: Iterable[str],
+        mode: str,
+        edits: int,
+        inexact: bool,
+        max_n_frac: float | None,
+    ) -> None: ...
+    def evaluate(
+        self, columns: list[tuple[bytes, bytes]], rows: int, any: bool
+    ) -> bytes: ...
+
+def inspect(path: _Path) -> dict[str, Any]: ...
+def fetch(
+    path: _Path, ids: list[int], names: list[str] | None
+) -> tuple[list[tuple[str, str]], list[_Buffers], int, list[int] | None]: ...
+def write(
+    path: _Path,
+    layout: Layout,
+    metadata: list[tuple[str, str]],
+    overwrite: bool,
+    batches: Iterable[tuple[int, dict[str, tuple[bytes, bytes]]]],
+) -> None: ...
