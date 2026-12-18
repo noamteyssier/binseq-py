@@ -14,6 +14,19 @@ maturin develop --release
 python -m pytest -q
 ```
 
+The Python source lives in `python/binseq`. Re-run `maturin develop --release`
+after upgrading an existing development checkout to this layout. The import
+name is unchanged. The reader supports CBQ v1 and v2. The writer produces v2
+even when copying v1. Upgrade downstream Rust readers to BINSEQ 0.12.0 before
+using these outputs. BINSEQ 0.11.0 cannot read CBQ v2.
+
+From clean checkouts, run `python scripts/check_sdist.py` with the
+development environment active to compare wheels built directly and from
+the source distribution. It checks file lists and Python sources, installs
+the rebuilt wheel into a temporary directory, and runs the suite there.
+The current source distribution bundles the sibling Rust dependency, which
+can include untracked files. Keep development archives local.
+
 ## Query a CBQ file
 
 Run from the project root.
