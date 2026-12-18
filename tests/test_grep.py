@@ -145,3 +145,11 @@ def test_sequence_filter_gather(engine):
         )
     empty = reads.filter(grep("sequence_1", "A" * 200))
     assert_frame_equal(empty.collect(engine=engine), data.clear())
+
+
+def test_sequence_filter_without_index(tmp_path):
+    # The parallel reader needs the index; the sequential fallback reports it.
+    path = tmp_path / "truncated.cbq"
+    path.write_bytes((Path(__file__).parent / "data/subset.cbq").read_bytes()[:-10])
+    with pytest.raises(OSError, match="index"):
+        scan_cbq(path).filter(grep("sequence_1", "CGG")).collect()
