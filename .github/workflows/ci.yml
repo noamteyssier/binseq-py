@@ -10,8 +10,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # sassy refuses release builds without AVX2; target-cpu keeps that guard satisfied.
-  RUSTFLAGS: -C target-cpu=x86-64-v3
+  # sassy refuses x86-64 release builds without AVX2; scoped to x86-64 Linux so arm64 macOS is unaffected.
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-cpu=x86-64-v3
 
 jobs:
   check:
