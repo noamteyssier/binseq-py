@@ -50,12 +50,41 @@ def scan_features(
     batch_blocks: int = 8,
     threads: int = 1,
 ) -> pl.LazyFrame:
-    """Scan record_id and named features, optionally keeping literal hits only.
+    """Compute window features while scanning a CBQ file.
 
-    The native predicate runs before any Polars filters or limits. Only projected
-    features and the predicate are evaluated. Each batch covers at most
-    batch_blocks CBQ blocks. Set threads > 1 for bounded ordered indexed
-    decoding. Pushed limits and one-block batches use the sequential reader.
+    Only sequences are decoded, and only projected features and the
+    predicate are evaluated. Duplicate features share output buffers. Use
+    `scan_cbq` when you need other record columns.
+
+    Set the `binseq.features` logger to DEBUG to see the projection and the
+    buffer bytes sent to Python per batch.
+
+    Args:
+        path: Local CBQ file.
+        features: Output column names mapped to features. Pass an empty
+            mapping to scan IDs only.
+        where: Optional `Segment.contains` predicate. It runs before any
+            Polars filters or limits.
+        batch_blocks: Maximum CBQ blocks per output batch. A batch also
+            ends at the first block boundary after 8,192 rows.
+        threads: Decoding threads. Values above 1 memory-map the file and
+            decode up to `batch_blocks` blocks in parallel, keeping input
+            order. Pushed limits and `batch_blocks=1` use one thread.
+
+    Returns:
+        A LazyFrame with UInt64 `record_id` and one column per feature.
+
+    Raises:
+        TypeError: A value is not a feature, or `where` is not `contains`.
+        ValueError: A name is empty or `record_id`, or a segment is missing.
+
+    Example:
+        >>> window = segment(1).slice(8, 32)
+        >>> lf = scan_features(
+        ...     "tests/data/subset.cbq",
+        ...     {"gc": window.gc_fraction()},
+        ...     where=window.contains("ACGT"),
+        ... )
     """
     _integer("batch_blocks", batch_blocks, 1)
     _integer("threads", threads, 1)

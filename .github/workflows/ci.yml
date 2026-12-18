@@ -39,18 +39,22 @@ jobs:
           repository: noamteyssier/binseq
           ref: a688d9795a2dbe868b43ed0116eb8714510d2d57
           path: binseq
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install 'maturin>=1.9,<2' pytest ruff==0.11.9
-      - name: Formatting and linting
+          enable-cache: true
+      - name: Install dependencies
+        working-directory: binseq-py
+        run: uv sync --locked --no-install-project
+      - name: Formatting, linting and types
         if: matrix.python == '3.11'
         working-directory: binseq-py
         run: |
           cargo fmt --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
-          ruff format --check
-          ruff check
+          uv run --no-sync ruff format --check
+          uv run --no-sync ruff check
+          uv run --no-sync ty check
       - name: Rust tests
         if: matrix.python == '3.11'
         working-directory: binseq-py
@@ -58,7 +62,8 @@ jobs:
           cargo test --locked --all-features
           cargo test --locked --all-features --release
       - name: Test installed wheel
+        working-directory: binseq-py
         run: |
-          maturin build --manifest-path binseq-py/Cargo.toml --release --locked -i python
-          python -m pip install "${{ matrix.arrow }}" binseq-py/target/wheels/*.whl
-          python -m pytest binseq-py/tests
+          uv run --no-sync maturin build --release --locked -i python --out dist
+          uv pip install "${{ matrix.arrow }}" dist/*.whl
+          uv run --no-sync pytest tests

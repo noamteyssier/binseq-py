@@ -79,7 +79,7 @@ def buffers(frame: pl.DataFrame, start: int):
     for column in frame:
         name = column.name
         if column.null_count():
-            row = start + column.is_null().arg_max()
+            row = start + (column.is_null().arg_max() or 0)
             raise ValueError(f"{name} contains null at row {row}")
         if name == "record_id" or name.startswith("length_"):
             continue
@@ -114,7 +114,31 @@ def write_cbq(
     metadata: Mapping[str, str] | None = None,
     overwrite: bool = False,
 ) -> None:
-    """Write a DataFrame to a local CBQ v2 file in row order."""
+    """Write a DataFrame to a local CBQ v2 file in row order.
+
+    The frame needs contiguous String columns `sequence_1` to `sequence_N`
+    (1–255 segments). Optional Binary `header_N` and `quality_N` groups must
+    cover every segment. UInt64 `flag` and Binary `tags` are optional.
+    `record_id` and `length_N` are accepted and regenerated. Other columns
+    and nulls are rejected.
+
+    Sequences must be ASCII, and lowercase acgt is stored as uppercase.
+    Each quality must match its sequence length. The file is written to a
+    temporary sibling and renamed when complete.
+
+    Args:
+        frame: Records to write.
+        path: Destination file.
+        metadata: String key-value pairs to store. Use
+            `{"segments": "R1,R2"}` for bqtools segment labels. After
+            filtering a copy, drop stale statistics from the source metadata.
+        overwrite: Replace an existing file.
+
+    Raises:
+        FileExistsError: `path` exists and `overwrite` is false.
+        ValueError: The columns or values do not form valid CBQ records.
+        TypeError: A column or metadata value has the wrong type.
+    """
     _write_frames(frame.iter_slices(8192), frame.schema, path, metadata, overwrite)
 
 
@@ -125,7 +149,23 @@ def sink_cbq(
     metadata: Mapping[str, str] | None = None,
     overwrite: bool = False,
 ) -> None:
-    """Stream ordered LazyFrame batches into a single local CBQ v2 file."""
+    """Stream a LazyFrame into a local CBQ v2 file in order.
+
+    Batches of 8,192 rows are written as they arrive. Columns, metadata and
+    overwrite rules match `write_cbq`. Keep every stored field for a
+    lossless copy. Operations like global sorts may still buffer in Polars.
+
+    Args:
+        frame: Records to write.
+        path: Destination file.
+        metadata: String key-value pairs to store.
+        overwrite: Replace an existing file.
+
+    Raises:
+        FileExistsError: `path` exists and `overwrite` is false.
+        ValueError: The columns or values do not form valid CBQ records.
+        TypeError: A column or metadata value has the wrong type.
+    """
     schema = frame.collect_schema()
     batches = frame.collect_batches(
         chunk_size=8192, maintain_order=True, engine="streaming", lazy=True

@@ -12,3 +12,16 @@ dependencies = ["polars>=2.2,<2.3", "pyarrow>=15.0.2,<27"]
 module-name = "binseq._native"
 # The sdist places the temporary Rust path dependency at its root under binseq/.
 python-source = "python"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.9,<2",
+    "pdoc",
+    "pytest",
+    "ruff==0.11.9",
+    "ty>=1.5.0",
+]
+
+[tool.uv]
+# Rebuild the extension when Rust sources change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }]

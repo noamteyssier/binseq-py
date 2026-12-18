@@ -180,12 +180,12 @@ def test_invalid_features():
         with pytest.raises(ValueError, match="offset|length"):
             view.slice(offset, length)
     with pytest.raises(TypeError, match="offset"):
-        view.slice(1.5)
+        view.slice(1.5)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="nonempty"):
         view.contains("")
     with pytest.raises(TypeError, match="literal"):
-        view.contains(None)
+        view.contains(None)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="named feature"):
         bq.expr()
     with pytest.raises(TypeError, match="bad"):
-        bq.expr(bad=pl.col("sequence_1"))
+        bq.expr(bad=pl.col("sequence_1"))  # ty: ignore[invalid-argument-type]

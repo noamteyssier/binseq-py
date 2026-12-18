@@ -152,9 +152,9 @@ def test_truncated_scan_and_early_stop(tmp_path):
 def test_invalid_features():
     w = bq.segment(1)
     with pytest.raises(TypeError, match="mapping"):
-        bq.scan_features(SHORT, w.gc_fraction())
+        bq.scan_features(SHORT, w.gc_fraction())  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError, match="segment feature"):
-        bq.scan_features(SHORT, {"gc": pl.lit(0)})
+        bq.scan_features(SHORT, {"gc": pl.lit(0)})  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError, match="where"):
         bq.scan_features(SHORT, {}, where=w.gc_fraction())
     with pytest.raises(ValueError, match="record_id"):

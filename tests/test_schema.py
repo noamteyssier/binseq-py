@@ -38,7 +38,7 @@ def test_metadata_and_values():
     with pytest.raises(ValueError, match="segment.1"):
         metadata_items({"segment.1": "R2"}, 1)
     with pytest.raises(TypeError, match="strings"):
-        metadata_items({"sample": 1}, 1)
+        metadata_items({"sample": 1}, 1)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="sequence_1.*row 21"):
         buffers(pl.DataFrame({"sequence_1": ["G", None]}), 20)
 
