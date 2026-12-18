@@ -145,3 +145,46 @@ def test_sequence_filter_gather(engine):
         )
     empty = reads.filter(grep("sequence_1", "A" * 200))
     assert_frame_equal(empty.collect(engine=engine), data.clear())
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_literal_pushdown(monkeypatch, engine):
+    import binseq
+    from polars.testing import assert_frame_equal
+
+    plans = []
+    native = binseq._FilteredScan
+
+    def trace(path, inputs, names, patterns):
+        plans.append(dict(patterns))
+        return native(path, inputs, names, patterns)
+
+    monkeypatch.setattr(binseq, "_FilteredScan", trace)
+    reads = scan_cbq(Path(__file__).resolve().parent / "data/subset.cbq")
+    data = reads.collect()
+    first = grep("sequence_1", "CCG", rc=True)
+    second = grep(pl.col("sequence_2"), "TT")
+    bounds = (pl.col("record_id") >= 1000) & (pl.col("record_id") < 20000)
+    expected = data.filter(first, second, bounds)
+    assert expected.height > 0
+    actual = reads.filter(first, second, bounds).collect(engine=engine)
+    assert_frame_equal(actual, expected)
+    assert plans == [{"sequence_1": "CGG", "sequence_2": "TT"}]
+
+    for predicate in (
+        first | second,
+        ~first,
+        grep(pl.col("sequence_1").str.slice(0, 4), "CGG"),
+        first & grep("sequence_2", "^TT"),
+        pl.col("sequence_1").str.starts_with("CGG"),
+    ):
+        plans.clear()
+        result = reads.filter(predicate).collect(engine=engine)
+        assert_frame_equal(result, data.filter(predicate))
+        assert not any(plans)
+
+
+def test_literal_validates_rejected_sequences():
+    reads = scan_cbq(Path(__file__).resolve().parent / "data/invalid-utf8.cbq")
+    with pytest.raises(ValueError, match="invalid UTF-8 in sequence_1 at record 1"):
+        reads.filter(grep("sequence_1", "A" * 200)).collect()

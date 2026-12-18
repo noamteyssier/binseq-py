@@ -82,8 +82,11 @@ Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
 the scan early, which also skips validation of the remaining blocks and trailer.
 
 With a pushed sequence filter and no pushed row limit, the reader can
-memory-map an indexed file and decode groups of blocks in parallel. Polars
-filters the predicate columns and record IDs in file order. The reader then
+memory-map an indexed file and decode groups of blocks in parallel. For
+single-literal fixed greps on sequence columns joined by AND, Rust can
+test each record before copying its sequence into Arrow. Simple record ID
+comparisons can accompany those greps. Polars handles remaining filters
+and other expressions in file order. The reader then
 decodes the remaining projected attributes only for blocks with matches.
 This saves work for sparse matches. Dense matches can require reading each
 block twice. Keep the file unchanged during the scan. As with projection,
@@ -287,7 +290,7 @@ from polars.io.plugins import register_io_source
 
 from ._expr import Feature, Segment, expr, gc_fraction, segment
 from ._features import scan_features
-from ._grep import grep
+from ._grep import _push_literals, grep
 from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
@@ -390,8 +393,11 @@ def _filtered_frames(reader, predicate, fields, inputs, missing, names):
     columns = [(name, fields[name]) for name in inputs]
     extra = [(name, fields[name]) for name in missing]
     while batches := reader.next_batches():
-        frame = pl.concat([_frame(columns, n, buf) for n, buf in batches])
-        hits = frame.filter(predicate)
+        frames = [_frame(columns, n, buf) for n, buf in batches if n]
+        if not frames:
+            continue
+        frame = pl.concat(frames)
+        hits = frame if predicate is None else frame.filter(predicate)
         if not hits.height:
             continue
         if extra:
@@ -434,13 +440,14 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
             if any(name.startswith("sequence_") for name in roots):
                 inputs = ["record_id", *sorted(roots - {"record_id"})]
                 missing = [name for name in names if name not in inputs]
+                patterns, residual = _push_literals(predicate)
                 try:
-                    filtered = _FilteredScan(path, inputs, missing)
+                    filtered = _FilteredScan(path, inputs, missing, patterns)
                 except OSError:
                     pass  # The sequential reader also supports unindexed files.
                 else:
                     yield from _filtered_frames(
-                        filtered, predicate, fields, inputs, missing, names
+                        filtered, residual, fields, inputs, missing, names
                     )
                     return
 

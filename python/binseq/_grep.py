@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from functools import lru_cache, partial
+from operator import eq, ge, gt, le, lt, ne
 from typing import Literal
 
 import polars as pl
@@ -13,15 +14,72 @@ def _compile(patterns, mode, edits, inexact, max_n_frac):
     return Matcher(patterns, mode, edits, inexact, max_n_frac)
 
 
+def _contains(series):
+    column, literal = series
+    pattern = literal.item()
+    if column.dtype == pl.String:
+        return column.str.contains(pattern, literal=True).fill_null(False)
+    if column.dtype == pl.Binary:
+        return column.bin.contains(pattern.encode()).fill_null(False)
+    raise TypeError("grep expects String or Binary columns")
+
+
+def _literal(target, pattern):
+    return pl.map_batches(
+        [target, pattern], _contains, return_dtype=pl.Boolean, is_elementwise=True
+    )
+
+
+def _conjuncts(expr):
+    children = expr.meta.pop()
+    if len(children) == 2:
+        right, left = children
+        if expr.meta.eq(left & right):
+            yield from _conjuncts(left)
+            yield from _conjuncts(right)
+            return
+    yield expr
+
+
+def _push_literals(predicate):
+    """Recognize exact grep expressions without parsing Polars' wire format."""
+    patterns = []
+    residual = None
+    for term in _conjuncts(predicate):
+        children = term.meta.pop()
+        if len(children) != 2:
+            return [], predicate
+        right, left = children
+        if not (
+            left.meta.is_column() and right.meta.is_literal() and right.meta.is_scalar()
+        ):
+            return [], predicate
+        name = left.meta.output_name()
+        if name == "record_id" and any(
+            term.meta.eq(op(left, right)) for op in (lt, le, gt, ge, eq, ne)
+        ):
+            residual = term if residual is None else residual & term
+            continue
+        if not name.startswith("sequence_"):
+            return [], predicate
+        # Separately constructed Python UDFs compare unequal with meta.eq.
+        # Compare their complete serialization, never deserialize arbitrary UDFs.
+        try:
+            candidate = _literal(left, right)
+            # Pushed UDFs include their resolved output field in Polars 2.2.
+            pl.LazyFrame(schema={name: pl.String}).select(candidate).collect_schema()
+            if term.meta.serialize() != candidate.meta.serialize():
+                return [], predicate
+        except (TypeError, ValueError, pl.exceptions.PolarsError):
+            return [], predicate
+        pattern = pl.select(right).item()
+        if not isinstance(pattern, str) or not pattern:
+            return [], predicate
+        patterns.append((name, pattern))
+    return patterns, residual
+
+
 def _evaluate(series, *, spec, match_any):
-    # A single literal can search Polars chunks without copying Arrow buffers.
-    patterns, mode, *_ = spec
-    if mode == "fixed" and len(patterns) == len(series) == 1:
-        column = series[0]
-        if column.dtype == pl.String:
-            return column.str.contains(patterns[0], literal=True).fill_null(False)
-        if column.dtype == pl.Binary:
-            return column.bin.contains(patterns[0].encode()).fill_null(False)
     columns = []
     rows = len(series[0])
     for column in series:
@@ -105,6 +163,8 @@ def grep(
         max_edits = 1 if mode == "fuzzy" else 0
     spec = (pats, mode, max_edits, inexact, max_n_frac)
     _compile(*spec)  # Validate before scanning. Keep the expression serializable.
+    if mode == "fixed" and len(pats) == len(targets) == 1:
+        return _literal(targets[0], pl.lit(pats[0]))
     return pl.map_batches(
         targets,
         partial(_evaluate, spec=spec, match_any=how == "any"),
