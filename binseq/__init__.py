@@ -8,6 +8,7 @@ import pyarrow as pa
 from polars.io.plugins import register_io_source
 
 from ._expr import expr, gc_fraction, segment
+from ._features import scan_features
 from ._grep import grep
 from ._native import Scan as _Scan
 from ._native import inspect as _inspect
@@ -19,6 +20,7 @@ __all__ = [
     "CbqInfo",
     "inspect_cbq",
     "scan_cbq",
+    "scan_features",
     "read_cbq",
     "segment",
     "expr",

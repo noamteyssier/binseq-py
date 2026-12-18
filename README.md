@@ -102,6 +102,31 @@ order. Use `window.contains("ACGT").to_polars()` for a single predicate.
 These expressions also work on DataFrames and Parquet scans. Polars
 decides how to evaluate them after reading the input columns.
 
+### Project features directly from CBQ
+
+```python
+projected = binseq.scan_features(
+    "tests/data/subset.cbq",
+    {"gc": window.gc_fraction()},
+    where=window.contains("ACGT"),
+)
+assert projected.collect().equals(hits.collect())
+```
+
+`scan_features` opens a new lazy source with the original UInt64
+`record_id` and the named scalar columns. Use an empty mapping for IDs
+alone. The optional `where` accepts one literal `contains` predicate and
+runs before any subsequent Polars filters or slices. Additional Polars
+expressions work on the projected columns. Use `scan_cbq` when you need
+original sequence, quality or other record columns.
+
+The reader visits each record once and shares windows between requested
+features. It validates requested strings before discarding a row and
+computes GC only on retained rows. Duplicate features share output
+buffers. One batch covers at most `batch_blocks` blocks (default 8) and
+stops at the next block boundary after 8,192 output rows. Empty windows
+produce null GC and false hits. A pushed limit can end the scan early.
+
 ## Compose grep expressions
 
 `grep` returns a Polars Boolean expression. Each call compiles a set of

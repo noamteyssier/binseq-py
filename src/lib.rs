@@ -1,3 +1,4 @@
+mod features;
 mod grep;
 mod write;
 use std::{fs::File, path::PathBuf};
@@ -172,6 +173,7 @@ impl Scan {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write::write, module)?)?;
+    module.add_class::<features::FeatureScan>()?;
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_class::<Scan>()
