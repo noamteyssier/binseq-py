@@ -39,7 +39,7 @@ jobs:
           repository: noamteyssier/binseq
           ref: a688d9795a2dbe868b43ed0116eb8714510d2d57
           path: binseq
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
           enable-cache: true
