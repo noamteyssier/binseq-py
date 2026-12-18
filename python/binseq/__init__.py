@@ -84,9 +84,8 @@ the scan early, which also skips validation of the remaining blocks and trailer.
 With a pushed sequence filter and no pushed row limit, the reader can
 memory-map an indexed file and decode groups of blocks in parallel. For
 single-literal fixed greps on sequence columns joined by AND, Rust can
-test each record before copying its sequence into Arrow. Simple record ID
-comparisons can accompany those greps. Polars handles remaining filters
-and other expressions in file order. The reader then
+test each record before copying its sequence into Arrow. Polars applies
+the other AND terms, and filters without such greps, in file order. The reader then
 decodes the remaining projected attributes only for blocks with matches.
 This saves work for sparse matches. Dense matches can require reading each
 block twice. Keep the file unchanged during the scan. As with projection,

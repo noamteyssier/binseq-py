@@ -1,6 +1,5 @@
 from collections.abc import Sequence
 from functools import lru_cache, partial
-from operator import eq, ge, gt, le, lt, ne
 from typing import Literal
 
 import polars as pl
@@ -41,41 +40,48 @@ def _conjuncts(expr):
     yield expr
 
 
+def _match_literal(term):
+    """Return `(column, pattern)` if `term` is exactly a single-literal grep."""
+    children = term.meta.pop()
+    if len(children) != 2:
+        return None
+    right, left = children
+    if not (
+        left.meta.is_column() and right.meta.is_literal() and right.meta.is_scalar()
+    ):
+        return None
+    name = left.meta.output_name()
+    if not name.startswith("sequence_"):
+        return None
+    # Separately constructed Python UDFs compare unequal with meta.eq.
+    # Compare their complete serialization, never deserialize arbitrary UDFs.
+    try:
+        candidate = _literal(left, right)
+        # Pushed UDFs include their resolved output field in Polars 2.2.
+        pl.LazyFrame(schema={name: pl.String}).select(candidate).collect_schema()
+        if term.meta.serialize() != candidate.meta.serialize():
+            return None
+    except (TypeError, ValueError, pl.exceptions.PolarsError):
+        return None
+    pattern = pl.select(right).item()
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    return name, pattern
+
+
 def _push_literals(predicate):
-    """Recognize exact grep expressions without parsing Polars' wire format."""
+    """Split AND terms into literal greps for Rust and a residual for Polars.
+
+    The scan decodes every predicate root, so any other elementwise term can
+    run on the records that survive the literals.
+    """
     patterns = []
     residual = None
     for term in _conjuncts(predicate):
-        children = term.meta.pop()
-        if len(children) != 2:
-            return [], predicate
-        right, left = children
-        if not (
-            left.meta.is_column() and right.meta.is_literal() and right.meta.is_scalar()
-        ):
-            return [], predicate
-        name = left.meta.output_name()
-        if name == "record_id" and any(
-            term.meta.eq(op(left, right)) for op in (lt, le, gt, ge, eq, ne)
-        ):
+        if hit := _match_literal(term):
+            patterns.append(hit)
+        else:
             residual = term if residual is None else residual & term
-            continue
-        if not name.startswith("sequence_"):
-            return [], predicate
-        # Separately constructed Python UDFs compare unequal with meta.eq.
-        # Compare their complete serialization, never deserialize arbitrary UDFs.
-        try:
-            candidate = _literal(left, right)
-            # Pushed UDFs include their resolved output field in Polars 2.2.
-            pl.LazyFrame(schema={name: pl.String}).select(candidate).collect_schema()
-            if term.meta.serialize() != candidate.meta.serialize():
-                return [], predicate
-        except (TypeError, ValueError, pl.exceptions.PolarsError):
-            return [], predicate
-        pattern = pl.select(right).item()
-        if not isinstance(pattern, str) or not pattern:
-            return [], predicate
-        patterns.append((name, pattern))
     return patterns, residual
 
 

@@ -171,11 +171,20 @@ def test_literal_pushdown(monkeypatch, engine):
     assert_frame_equal(actual, expected)
     assert plans == [{"sequence_1": "CGG", "sequence_2": "TT"}]
 
+    # Other AND terms run in Polars on the records that survive the literal.
+    for predicate in (
+        first & grep("sequence_2", "^TT"),
+        first & (pl.col("length_1") > 100) & pl.col("sequence_2").str.ends_with("A"),
+    ):
+        plans.clear()
+        result = reads.filter(predicate).collect(engine=engine)
+        assert_frame_equal(result, data.filter(predicate))
+        assert plans == [{"sequence_1": "CGG"}]
+
     for predicate in (
         first | second,
         ~first,
         grep(pl.col("sequence_1").str.slice(0, 4), "CGG"),
-        first & grep("sequence_2", "^TT"),
         pl.col("sequence_1").str.starts_with("CGG"),
     ):
         plans.clear()
