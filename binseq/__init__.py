@@ -10,10 +10,11 @@ from polars.io.plugins import register_io_source
 from ._grep import grep
 from ._native import Scan as _Scan
 from ._native import inspect as _inspect
-from ._write import write_cbq
+from ._write import sink_cbq, write_cbq
 
 __all__ = [
     "write_cbq",
+    "sink_cbq",
     "CbqInfo",
     "inspect_cbq",
     "scan_cbq",

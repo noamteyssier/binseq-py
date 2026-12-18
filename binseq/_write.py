@@ -102,12 +102,30 @@ def write_cbq(
     overwrite: bool = False,
 ) -> None:
     """Write a DataFrame to a local CBQ v2 file in row order."""
-    schema = frame.schema
+    _write_frames(frame.iter_slices(8192), frame.schema, path, metadata, overwrite)
+
+
+def sink_cbq(
+    frame: pl.LazyFrame,
+    path: str | Path,
+    *,
+    metadata: Mapping[str, str] | None = None,
+    overwrite: bool = False,
+) -> None:
+    """Stream ordered LazyFrame batches into a single local CBQ v2 file."""
+    schema = frame.collect_schema()
+    batches = frame.collect_batches(
+        chunk_size=8192, maintain_order=True, engine="streaming", lazy=True
+    )
+    _write_frames(batches, schema, path, metadata, overwrite)
+
+
+def _write_frames(frames, schema, path, metadata, overwrite):
     fields = layout(schema)
     _write(
         Path(path).absolute(),
         fields,
         metadata_items(metadata, fields.segments),
         overwrite,
-        _batches(frame.iter_slices(8192), schema),
+        _batches(frames, schema),
     )
