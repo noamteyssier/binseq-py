@@ -89,3 +89,21 @@ def test_cbq_grep_counts(engine):
         reads.filter(first & second).select(pl.len()).collect(engine=engine).item()
         == 283
     )
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_bqtools_patterns(engine):
+    reads = scan_cbq(Path(__file__).resolve().parent / "data/subset.cbq")
+    both = ["sequence_1", "sequence_2"]
+    # See tests/data/README.md for the corresponding bqtools invocations.
+    patterns = {
+        "either": grep(both, ["CGGT", "ACGC"], how="any"),
+        "rc": grep(both, "CGGTATTG", rc=True),
+        "regex": grep(both, "^CGG[TA]"),
+        "iupac": grep(both, "CGGTATTN", max_edits=0),
+        "edit": grep(both, "CGGTATTG", max_edits=1),
+        "inexact": grep(both, "CGGTATTG", max_edits=1, inexact=True),
+        "no_n": grep(both, "CGGTATTG", max_edits=1, max_n_frac=0),
+    }
+    counts = reads.select(expr.sum().alias(name) for name, expr in patterns.items())
+    assert counts.collect(engine=engine).row(0) == (24425, 7, 105, 38, 383, 367, 383)

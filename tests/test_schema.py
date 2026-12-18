@@ -41,3 +41,12 @@ def test_metadata_and_values():
         metadata_items({"sample": 1}, 1)
     with pytest.raises(ValueError, match="sequence_1.*row 21"):
         buffers(pl.DataFrame({"sequence_1": ["G", None]}), 20)
+
+
+@pytest.mark.parametrize(
+    "labels", ["R1", "R1,R1", "R1, R1", "R1,", "R1,..", "R1,a/b", "R1,a\\b"]
+)
+def test_segment_names(labels):
+    with pytest.raises(ValueError, match="segments"):
+        metadata_items({"segments": labels}, 2)
+    assert metadata_items({"segments": "R1,R2"}, 2) == [("segments", "R1,R2")]

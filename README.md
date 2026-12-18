@@ -162,3 +162,6 @@ The sink requests ordered batches of 8,192 rows and uses the same writer
 and overwrite policy as `write_cbq`. Keep all stored fields for a lossless
 copy. A projection that drops a field omits it from the output. Polars
 may buffer additional data for operations such as global sorts.
+
+For bqtools compatibility use `metadata={"segments": "R1,R2"}` for a
+paired file. Supply one unique, file-safe label per segment in order.

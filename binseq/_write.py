@@ -54,6 +54,19 @@ def metadata_items(metadata: Mapping[str, str] | None, segments: int):
     for key, value in items:
         if not isinstance(key, str) or not isinstance(value, str):
             raise TypeError("metadata keys and values must be strings")
+        if key == "segments":
+            labels = [label.strip() for label in value.split(",")]
+            if (
+                len(labels) != segments
+                or len(set(labels)) != segments
+                or any(
+                    label in ("", ".", "..") or any(c in label for c in "/\\\0")
+                    for label in labels
+                )
+            ):
+                raise ValueError(
+                    f"segments must contain {segments} unique file-safe labels"
+                )
         index = key.removeprefix("segment.")
         if key.startswith("segment.") and index.isdecimal() and int(index) >= segments:
             raise ValueError(f"{key} exceeds the {segments} output segments")
