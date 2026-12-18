@@ -15,7 +15,20 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.11'
+            arrow: pyarrow==15.0.2
+          - os: ubuntu-latest
+            python: '3.14'
+            arrow: pyarrow==26.0.1
+          - os: macos-latest
+            python: '3.13'
+            arrow: pyarrow==26.0.1
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,9 +41,10 @@ jobs:
           path: binseq
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.13'
+          python-version: ${{ matrix.python }}
       - run: python -m pip install 'maturin>=1.9,<2' pytest ruff==0.11.9
       - name: Formatting and linting
+        if: matrix.python == '3.11'
         working-directory: binseq-py
         run: |
           cargo fmt --check
@@ -38,6 +52,7 @@ jobs:
           ruff format --check
           ruff check
       - name: Rust tests
+        if: matrix.python == '3.11'
         working-directory: binseq-py
         run: |
           cargo test --locked --all-features
@@ -45,5 +60,5 @@ jobs:
       - name: Test installed wheel
         run: |
           maturin build --manifest-path binseq-py/Cargo.toml --release --locked -i python
-          python -m pip install binseq-py/target/wheels/*.whl
+          python -m pip install "${{ matrix.arrow }}" binseq-py/target/wheels/*.whl
           python -m pytest binseq-py/tests

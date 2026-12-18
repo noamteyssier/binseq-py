@@ -5,8 +5,8 @@ build-backend = "maturin"
 [project]
 name = "binseq"
 dynamic = ["version"]
-requires-python = ">=3.10"
-dependencies = ["polars>=2.2,<2.3", "pyarrow>=15"]
+requires-python = ">=3.11"
+dependencies = ["polars>=2.2,<2.3", "pyarrow>=15.0.2,<27"]
 
 [tool.maturin]
 module-name = "binseq._native"
