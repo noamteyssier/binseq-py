@@ -171,5 +171,28 @@ impl Scan {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<grep::Matcher>()?;
+    module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_class::<Scan>()
+}
+
+#[pyfunction]
+fn inspect(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+    use binseq::cbq::MmapReader;
+    use pyo3::types::PyDict;
+    let reader = MmapReader::new(path).map_err(invalid)?;
+    let header = reader.header();
+    let info = PyDict::new(py);
+    info.set_item("version", header.version)?;
+    info.set_item("num_segments", header.num_segments())?;
+    info.set_item("has_headers", header.has_headers())?;
+    info.set_item("has_qualities", header.has_qualities())?;
+    info.set_item("has_flags", header.has_flags())?;
+    info.set_item("num_records", reader.num_records())?;
+    info.set_item("num_blocks", reader.num_blocks())?;
+    let metadata = PyDict::new(py);
+    for (key, value) in reader.metadata().iter() {
+        metadata.set_item(key, value)?;
+    }
+    info.set_item("metadata", metadata)?;
+    Ok(info)
 }

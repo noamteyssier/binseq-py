@@ -112,3 +112,11 @@ print(reads.select(either.sum().alias("hits"), either.mean().alias("fraction")).
   bitmap. The process caches up to 32 compiled pattern sets. Separate calls
   can make separate passes over the same column. Results indicate presence
   per record and do not include alignment coordinates or hit multiplicity.
+
+## Inspect a file
+
+`info = binseq.inspect_cbq(path)` reads the header, metadata and embedded
+index. Use `info.version`, `info.num_segments`, `info.num_records`,
+`info.num_blocks`, `info.has_headers`, `info.has_qualities`, `info.has_flags`
+and `info.metadata` without decoding records. Inspection requires an intact
+index. It cannot detect corruption inside compressed record data.

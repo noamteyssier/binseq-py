@@ -1,5 +1,6 @@
 """Read local CBQ files with Polars."""
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import polars as pl
@@ -8,8 +9,9 @@ from polars.io.plugins import register_io_source
 
 from ._grep import grep
 from ._native import Scan as _Scan
+from ._native import inspect as _inspect
 
-__all__ = ["scan_cbq", "read_cbq", "gc_fraction", "grep"]
+__all__ = ["CbqInfo", "inspect_cbq", "scan_cbq", "read_cbq", "gc_fraction", "grep"]
 
 _TYPES = {
     "u64": (pl.UInt64, pa.uint64()),
@@ -65,3 +67,22 @@ def gc_fraction(sequence: str | pl.Expr) -> pl.Expr:
     seq = pl.col(sequence) if isinstance(sequence, str) else sequence
     length = seq.str.len_bytes()
     return seq.str.count_matches("[GCgc]") / pl.when(length > 0).then(length)
+
+
+@dataclass(frozen=True)
+class CbqInfo:
+    """File attributes and counts from the embedded CBQ index."""
+
+    version: int
+    num_segments: int
+    has_headers: bool
+    has_qualities: bool
+    has_flags: bool
+    num_records: int
+    num_blocks: int
+    metadata: dict[str, str]
+
+
+def inspect_cbq(path: str | Path) -> CbqInfo:
+    """Read the header, metadata and index without validating record payloads."""
+    return CbqInfo(**_inspect(path))
