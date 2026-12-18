@@ -197,3 +197,11 @@ def test_literal_validates_rejected_sequences():
     reads = scan_cbq(Path(__file__).resolve().parent / "data/invalid-utf8.cbq")
     with pytest.raises(ValueError, match="invalid UTF-8 in sequence_1 at record 1"):
         reads.filter(grep("sequence_1", "A" * 200)).collect()
+
+
+def test_sequence_filter_without_index(tmp_path):
+    # The parallel reader needs the index; the sequential fallback reports it.
+    path = tmp_path / "truncated.cbq"
+    path.write_bytes((Path(__file__).parent / "data/subset.cbq").read_bytes()[:-10])
+    with pytest.raises(OSError, match="index"):
+        scan_cbq(path).filter(grep("sequence_1", "CGG")).collect()
