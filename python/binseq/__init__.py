@@ -81,9 +81,16 @@ into Python bytes and passed through PyArrow, avoiding Python objects per read.
 Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
 the scan early, which also skips validation of the remaining blocks and trailer.
 
-The ordinary scan is sequential and copies projected values. It cannot skip
-blocks by predicate. The Polars I/O plugin interface is unstable, so the dependency
-range targets the tested 2.2 series.
+With a pushed sequence filter and no pushed row limit, the reader can
+memory-map an indexed file and decode groups of blocks in parallel. Polars
+filters the predicate columns and record IDs in file order. The reader then
+decodes the remaining projected attributes only for blocks with matches.
+This saves work for sparse matches. Dense matches can require reading each
+block twice. Keep the file unchanged during the scan. As with projection,
+skipped attributes are not validated.
+
+The Polars I/O plugin interface is unstable, so the dependency range targets
+the tested 2.2 series.
 
 ## Fetch records by ID
 
@@ -206,7 +213,7 @@ print(reads.select(either.sum().alias("hits"), either.mean().alias("fraction")).
 - The default `how="all"` requires every pattern to occur somewhere in the row.
   Different segments may satisfy different patterns. A single match cannot cross
   a segment boundary. Empty and null targets are skipped.
-- Auto mode uses Aho-Corasick for uppercase ACGT literals and Rust byte regexes
+- Auto mode uses fixed matching for uppercase ACGT literals and Rust byte regexes
   otherwise. Set `mode="fixed"` to search literal text including punctuation.
   Binary headers are supported, for example `grep("header_1", "^LH00181:")`.
   Use `rc=True` to reverse complement uppercase ACGT patterns before searching.
@@ -281,6 +288,7 @@ from polars.io.plugins import register_io_source
 from ._expr import Feature, Segment, expr, gc_fraction, segment
 from ._features import scan_features
 from ._grep import grep
+from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
 from ._native import inspect as _inspect
@@ -378,13 +386,29 @@ def fetch_cbq(
     return frame[order] if order else frame
 
 
+def _filtered_frames(reader, predicate, fields, inputs, missing, names):
+    columns = [(name, fields[name]) for name in inputs]
+    extra = [(name, fields[name]) for name in missing]
+    while batches := reader.next_batches():
+        frame = pl.concat([_frame(columns, n, buf) for n, buf in batches])
+        hits = frame.filter(predicate)
+        if not hits.height:
+            continue
+        if extra:
+            # Filtering preserves the unique, increasing source ordinals.
+            buffers = reader.gather(hits["record_id"].to_list())
+            hits = hits.hstack(_frame(extra, hits.height, buffers))
+        yield hits.select(names) if names else pl.DataFrame(height=hits.height)
+
+
 def scan_cbq(path: str | Path) -> pl.LazyFrame:
     """Scan a local CBQ file lazily, keeping all segments of a record on one row.
 
     The header and metadata are read up front to discover the schema. Each
     execution opens a new reader and decodes only the projected columns.
     Filters are applied to decoded batches and a pushed row limit can stop
-    the scan early.
+    the scan early. Sequence filters may memory-map indexed files for
+    parallel decoding. Keep the file unchanged during the scan.
 
     Args:
         path: Local CBQ v1 or v2 file.
@@ -403,11 +427,25 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
     schema = {name: _TYPES[kind][0] for name, kind in fields.items()}
 
     def source(with_columns, predicate, n_rows, batch_size):
-        # A CBQ block is the natural batch size. Open a fresh cursor per execution.
-        reader = _Scan(path)
         names = list(schema) if with_columns is None else with_columns
-        reader.project(names)
         selected = [(name, fields[name]) for name in names]
+        if predicate is not None and n_rows is None:
+            roots = set(predicate.meta.root_names())
+            if any(name.startswith("sequence_") for name in roots):
+                inputs = ["record_id", *sorted(roots - {"record_id"})]
+                missing = [name for name in names if name not in inputs]
+                try:
+                    filtered = _FilteredScan(path, inputs, missing)
+                except OSError:
+                    pass  # The sequential reader also supports unindexed files.
+                else:
+                    yield from _filtered_frames(
+                        filtered, predicate, fields, inputs, missing, names
+                    )
+                    return
+
+        reader = _Scan(path)
+        reader.project(names)
         while n_rows is None or n_rows > 0:
             batch = reader.next_batch(n_rows)
             if batch is None:

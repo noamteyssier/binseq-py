@@ -53,31 +53,41 @@ pub fn fetch(
         };
 
         let size = unique.len();
-        let mut buffers = allocate(&fields, size);
-        let mut wanted = unique.into_iter().peekable();
-        while let Some(&id) = wanted.peek() {
-            let missing = || PyOSError::new_err("Inconsistent CBQ record index");
-            let i = reader.index().block_for_record(id).ok_or_else(missing)?;
-            let block = reader.read_block(i).map_err(invalid)?;
-            for record in block.records() {
-                if wanted.peek() == Some(&record.index()) {
-                    for (&field, buffer) in fields.iter().zip(&mut buffers) {
-                        field.append(&record, buffer)?;
-                    }
-                    wanted.next();
-                    if wanted.peek().is_none() {
-                        break;
-                    }
-                }
-            }
-            if wanted.peek() == Some(&id) {
-                return Err(missing());
-            }
-        }
+        let buffers = gather_sorted(&mut reader, &fields, unique)?;
         let types = names
             .into_iter()
             .zip(fields.iter().map(|f| f.dtype()))
             .collect();
         Ok((types, buffers, size, gather))
     })
+}
+
+pub(crate) fn gather_sorted(
+    reader: &mut MmapReader,
+    fields: &[super::Field],
+    unique: Vec<u64>,
+) -> PyResult<Vec<Buffers>> {
+    let size = unique.len();
+    let mut buffers = allocate(fields, size);
+    let mut wanted = unique.into_iter().peekable();
+    while let Some(&id) = wanted.peek() {
+        let missing = || PyOSError::new_err("Inconsistent CBQ record index");
+        let i = reader.index().block_for_record(id).ok_or_else(missing)?;
+        let block = reader.read_block(i).map_err(invalid)?;
+        for record in block.records() {
+            if wanted.peek() == Some(&record.index()) {
+                for (&field, buffer) in fields.iter().zip(&mut buffers) {
+                    field.append(&record, buffer)?;
+                }
+                wanted.next();
+                if wanted.peek().is_none() {
+                    break;
+                }
+            }
+        }
+        if wanted.peek() == Some(&id) {
+            return Err(missing());
+        }
+    }
+    Ok(buffers)
 }

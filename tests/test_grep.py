@@ -107,3 +107,41 @@ def test_bqtools_patterns(engine):
     }
     counts = reads.select(expr.sum().alias(name) for name, expr in patterns.items())
     assert counts.collect(engine=engine).row(0) == (24425, 7, 105, 38, 383, 367, 383)
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_single_literal_chunks(binary):
+    values = ["a.c", "abc", "", None]
+    if binary:
+        values = [b"a.c", b"abc", b"", None]
+    frame = pl.DataFrame({"seq": values})
+    chunks = pl.concat([frame, frame], rechunk=False)
+    hits = chunks.select(grep("seq", "a.c", mode="fixed")).to_series()
+    assert hits.to_list() == [True, False, False, False] * 2
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_sequence_filter_gather(engine):
+    from polars.testing import assert_frame_equal
+
+    reads = scan_cbq(Path(__file__).resolve().parent / "data/subset.cbq")
+    data = reads.collect()
+    predicates = (
+        grep("sequence_1", "CGG"),
+        grep("sequence_1", "TT"),
+        pl.col("record_id") >= 10000,
+    )
+    expected = data.filter(*predicates)
+    assert expected.height > 0
+    query = reads.filter(*predicates)
+    assert_frame_equal(query.collect(engine=engine), expected)
+    for names in [
+        ["quality_2", "header_1"],
+        ["sequence_1"],
+        ["sequence_2", "record_id"],
+    ]:
+        assert_frame_equal(
+            query.select(names).collect(engine=engine), expected.select(names)
+        )
+    empty = reads.filter(grep("sequence_1", "A" * 200))
+    assert_frame_equal(empty.collect(engine=engine), data.clear())
