@@ -246,3 +246,22 @@ def test_invalid_utf8_sequence_is_value_error(threads):
     )
     with pytest.raises(ValueError, match="invalid UTF-8 in sequence_1 at record 1"):
         q.collect()
+
+
+def test_scan_diagnostics(caplog):
+    w = bq.segment(1).slice(8, 32)
+    q = bq.scan_features(
+        PAIRED,
+        {"gc": w.gc_fraction(), "same": w.gc_fraction()},
+        where=w.contains("ACGT"),
+        threads=3,
+    )
+    assert "batch_blocks=8" in q.explain()
+    with caplog.at_level("DEBUG", logger="binseq.features"):
+        q.head(1).collect()
+    assert "views=1 decode=Seq where=True limit=1" in caplog.text
+    assert "rows=1 buffer_bytes=16" in caplog.text
+    caplog.clear()
+    with caplog.at_level("DEBUG", logger="binseq.features"):
+        bq.scan_features(SHORT, {"gc": w.gc_fraction()}).select("record_id").collect()
+    assert "views=0 decode=SeqLen" in caplog.text
