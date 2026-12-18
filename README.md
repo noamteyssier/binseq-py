@@ -149,3 +149,16 @@ Empty sequences are allowed and each quality must match its sequence length.
 Supply valid SAM/BAM auxiliary bytes for tags. Output uses CBQ v2 and the
 upstream codec defaults. The writer finishes the index in a temporary sibling
 file before publishing. To replace an existing file pass `overwrite=True`.
+
+## Stream a LazyFrame
+
+```python
+info = binseq.inspect_cbq("tests/data/subset.cbq")
+binseq.sink_cbq(reads.filter(r1 & r2), "hits.cbq", metadata=info.metadata)
+print(binseq.inspect_cbq("hits.cbq").num_records)  # 283
+```
+
+The sink requests ordered batches of 8,192 rows and uses the same writer
+and overwrite policy as `write_cbq`. Keep all stored fields for a lossless
+copy. A projection that drops a field omits it from the output. Polars
+may buffer additional data for operations such as global sorts.
