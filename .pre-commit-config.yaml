@@ -1,0 +1,43 @@
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --all-targets --all-features -- -D warnings
+        language: system
+        types_or: [rust, toml]
+        pass_filenames: false
+      # --no-sync: don't rebuild the extension on every commit.
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --no-sync ruff format --check
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+      - id: ty-check
+        name: ty check
+        entry: uv run --no-sync ty check
+        language: system
+        types_or: [python, pyi, toml]
+        pass_filenames: false
+      - id: strip-co-authored-by
+        name: strip co-authored-by trailers
+        entry: perl -0777 -i -pe 's/^co-authored-by:.*\n//gim; s/\s+\z/\n/'
+        language: system
+        stages: [commit-msg]
+        always_run: true

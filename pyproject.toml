@@ -17,6 +17,7 @@ python-source = "python"
 dev = [
     "maturin>=1.9,<2",
     "pdoc",
+    "prek>=0.6.1",
     "pytest",
     "ruff==0.11.9",
     "ty>=1.5.0",
