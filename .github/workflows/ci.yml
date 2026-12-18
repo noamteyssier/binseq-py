@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: binseq-py
+      # Keep the sibling path used by Cargo until BINSEQ 0.12 is published.
+      - uses: actions/checkout@v7
+        with:
+          repository: noamteyssier/binseq
+          ref: 17d8be7b9526c27c4ccb419d22243e8cb6a9fc9c
+          path: binseq
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install 'maturin>=1.9,<2' pytest ruff==0.11.9
+      - name: Formatting and linting
+        working-directory: binseq-py
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          ruff format --check
+          ruff check
+      - name: Rust tests
+        working-directory: binseq-py
+        run: |
+          cargo test --locked --all-features
+          cargo test --locked --all-features --release
+      - name: Test installed wheel
+        run: |
+          maturin build --manifest-path binseq-py/Cargo.toml --release --locked -i python
+          python -m pip install binseq-py/target/wheels/*.whl
+          python -m pytest binseq-py/tests

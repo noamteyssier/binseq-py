@@ -7,25 +7,37 @@ from binseq import grep, scan_cbq
 
 
 def test_across_segments_and_overlaps():
-    df = pl.DataFrame({
-        "a": ["ACAC", "AC", None, "A", ""],
-        "b": ["", "CA", "AC", "C", None],
-    })
+    df = pl.DataFrame(
+        {
+            "a": ["ACAC", "AC", None, "A", ""],
+            "b": ["", "CA", "AC", "C", None],
+        }
+    )
     targets = ["a", "b"]
     assert df.select(grep(targets, ["AC", "CA"])).to_series().to_list() == [
-        True, True, False, False, False
+        True,
+        True,
+        False,
+        False,
+        False,
     ]
     assert df.select(grep(targets, ["AC", "CA"], how="any")).to_series().to_list() == [
-        True, True, True, False, False
+        True,
+        True,
+        True,
+        False,
+        False,
     ]
     assert df.clear().select(grep(targets, "AC")).shape == (0, 1)
 
 
 def test_composition_and_slices():
-    df = pl.DataFrame({
-        "a": ["ACG", "CGT", "TCGT", "CGT", "CGTA"],
-        "h": [b"r0", b"r1", b"r2", b"r3", b"r4"],
-    })
+    df = pl.DataFrame(
+        {
+            "a": ["ACG", "CGT", "TCGT", "CGT", "CGTA"],
+            "h": [b"r0", b"r1", b"r2", b"r3", b"r4"],
+        }
+    )
     expr = grep(pl.col("a").str.slice(0, 3), "ACG", rc=True) & ~grep("h", r"^r[34]$")
     assert df.slice(1, 3).filter(expr)["h"].to_list() == [b"r1"]
     assert df.select(grep("a", "A.G", mode="fixed").sum()).item() == 0
@@ -42,16 +54,19 @@ def test_sassy():
     assert df.filter(grep("seq", "ACGT", max_edits=1, max_n_frac=1)).height == 5
 
 
-@pytest.mark.parametrize("patterns,options", [
-    ([], {}),
-    ("", {}),
-    ("(", {}),
-    ("A.C", {"rc": True}),
-    (["ACG", "ACGT"], {"max_edits": 1}),
-    ("A" * 65, {"max_edits": 1}),
-    ("ACGT", {"max_edits": 1, "max_n_frac": 1.1}),
-    ("ACGT", {"inexact": True}),
-])
+@pytest.mark.parametrize(
+    "patterns,options",
+    [
+        ([], {}),
+        ("", {}),
+        ("(", {}),
+        ("A.C", {"rc": True}),
+        (["ACG", "ACGT"], {"max_edits": 1}),
+        ("A" * 65, {"max_edits": 1}),
+        ("ACGT", {"max_edits": 1, "max_n_frac": 1.1}),
+        ("ACGT", {"inexact": True}),
+    ],
+)
 def test_invalid_patterns(patterns, options):
     with pytest.raises(ValueError):
         grep("seq", patterns, **options)
@@ -70,4 +85,7 @@ def test_cbq_grep_counts(engine):
         first.sum().alias("first"),
     ).collect(engine=engine)
     assert counts.row(0) == (24197, 376, 289)
-    assert reads.filter(first & second).select(pl.len()).collect(engine=engine).item() == 283
+    assert (
+        reads.filter(first & second).select(pl.len()).collect(engine=engine).item()
+        == 283
+    )
