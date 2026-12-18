@@ -20,7 +20,7 @@ def _contains(series):
         return column.str.contains(pattern, literal=True).fill_null(False)
     if column.dtype == pl.Binary:
         return column.bin.contains(pattern.encode()).fill_null(False)
-    raise TypeError("grep expects String or Binary columns")
+    raise TypeError("Matching expects String or Binary columns")
 
 
 def _literal(target, pattern):
@@ -85,18 +85,24 @@ def _push_literals(predicate):
     return patterns, residual
 
 
-def _evaluate(series, *, spec, match_any):
+def _buffers(series):
     columns = []
     rows = len(series[0])
     for column in series:
         if column.dtype not in (pl.String, pl.Binary):
-            raise TypeError("grep expects String or Binary columns")
+            raise TypeError("Matching expects String or Binary columns")
         array = column.fill_null("" if column.dtype == pl.String else b"").to_arrow()
         # Slices can refer to much larger parent buffers. Rebase their offsets.
         if array.offset or len(array.buffers()[1]) != (rows + 1) * 8:
             array = pa.concat_arrays([array])
         _, offsets, data = array.buffers()
         columns.append((bytes(offsets), bytes(data)))
+    return columns
+
+
+def _evaluate(series, *, spec, match_any):
+    rows = len(series[0])
+    columns = _buffers(series)
     bitmap = _compile(*spec).evaluate(columns, rows, match_any)
     return pl.Series(
         pa.Array.from_buffers(pa.bool_(), rows, [None, pa.py_buffer(bitmap)])
@@ -153,6 +159,8 @@ def grep(
         raise ValueError("Provide a target and set how to 'any' or 'all'")
     if not all(isinstance(p, str) for p in pats):
         raise TypeError("Patterns must be strings")
+    if mode not in ("auto", "fixed", "regex", "fuzzy"):
+        raise ValueError("Unknown grep mode")
     dna = all(set(p) <= set("ACGT") for p in pats)
     if mode == "auto":
         mode = "fuzzy" if max_edits is not None else "fixed" if dna else "regex"
@@ -177,3 +185,122 @@ def grep(
         return_dtype=pl.Boolean,
         is_elementwise=True,
     )
+
+
+_Targets = str | pl.Expr | Sequence[str | pl.Expr]
+_Strings = str | Sequence[str] | pl.Series
+
+
+def _strings(values: _Strings) -> tuple[str, ...]:
+    return (values,) if isinstance(values, str) else tuple(values)
+
+
+class _MatchIds:
+    def __init__(self, spec):
+        self.spec = spec
+        # Avoid hashing a large pattern tuple for every streaming batch.
+        self.matcher = _compile(*spec)
+
+    def __reduce__(self):
+        return type(self), (self.spec,)
+
+    def __call__(self, series):
+        rows = len(series[0])
+        offsets, data = self.matcher.match_ids(_buffers(series), rows)
+        ids = pa.Array.from_buffers(
+            pa.uint32(), len(data) // 4, [None, pa.py_buffer(data)]
+        )
+        return pl.Series(
+            pa.Array.from_buffers(
+                pa.large_list(pa.uint32()),
+                rows,
+                [None, pa.py_buffer(offsets)],
+                children=[ids],
+            )
+        )
+
+
+def match_patterns(sequence: _Targets, patterns: _Strings) -> pl.Expr:
+    """Return the zero-based IDs of exact literal matches in each record.
+
+    IDs are positions in the supplied pattern list, in ascending order.
+    Each ID appears once per row even for repeated hits across targets.
+    Overlapping matches and duplicate library entries keep distinct IDs.
+    Null targets are skipped. A row with no matches yields an empty list.
+
+    Args:
+        sequence: One or more String or Binary columns or expressions.
+        patterns: Nonempty case-sensitive literal strings, in library order.
+
+    Returns:
+        A List(UInt32) expression named `pattern_id`. Use
+        `explode("pattern_id", empty_as_null=False)` to keep only hits.
+
+    Example:
+        >>> df = pl.DataFrame({"seq": ["AAAA", "AC", None]})
+        >>> df.select(match_patterns("seq", ["AA", "A", "AA"])).to_series().to_list()
+        [[0, 1, 2], [1], []]
+    """
+    targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
+    if not targets:
+        raise ValueError("Provide at least one target")
+    pats = _strings(patterns)
+    if not all(isinstance(p, str) for p in pats):
+        raise TypeError("Patterns must be strings")
+    spec = (pats, "ids", 0, False, None)
+    return pl.map_batches(
+        targets, _MatchIds(spec), return_dtype=pl.List(pl.UInt32), is_elementwise=True
+    ).alias("pattern_id")
+
+
+def count_patterns(
+    reads: pl.LazyFrame,
+    sequence: _Targets,
+    patterns: _Strings,
+    *,
+    names: _Strings | None = None,
+) -> pl.LazyFrame:
+    """Count matching records per literal in a lazy Polars query.
+
+    Use directly or with `LazyFrame.pipe`. Each record contributes at most
+    once per pattern across all targets, following `match_patterns` semantics.
+    Duplicate and unmatched library entries are retained in input order.
+
+    Args:
+        reads: Input LazyFrame, optionally filtered or transformed.
+        sequence: One or more String or Binary columns or expressions.
+        patterns: Nonempty case-sensitive literal strings in library order.
+        names: Optional string labels aligned with the patterns.
+
+    Returns:
+        A LazyFrame with optional `name`, `pattern` and UInt64 `count` columns.
+
+    Example:
+        >>> reads = pl.LazyFrame({"seq": ["AAA", "AC"]})
+        >>> query = reads.pipe(count_patterns, "seq", ["AA", "A", "G"])
+        >>> query.collect(engine="streaming").rows()
+        [('AA', 1), ('A', 2), ('G', 0)]
+    """
+    pats = _strings(patterns)
+    matches = match_patterns(sequence, pats)
+    labels = {}
+    if names is not None:
+        ids = _strings(names)
+        if len(ids) != len(pats):
+            raise ValueError("Provide one name per pattern")
+        if not all(isinstance(n, str) for n in ids):
+            raise TypeError("Names must be strings")
+        labels["name"] = ids
+
+    library = pl.LazyFrame({**labels, "pattern": pats}).with_row_index("pattern_id")
+    # Sum UInt64 weights so counts are independent of the Polars index width.
+    counts = (
+        reads.select(matches)
+        .explode("pattern_id", empty_as_null=False)
+        .with_columns(pl.lit(1, dtype=pl.UInt64).alias("count"))
+        .group_by("pattern_id")
+        .agg(pl.col("count").sum())
+    )
+    return library.join(
+        counts, on="pattern_id", how="left", maintain_order="left"
+    ).select(*labels, "pattern", pl.col("count").fill_null(0))

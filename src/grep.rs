@@ -1,4 +1,4 @@
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use pyo3::types::PyBytes;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use regex::bytes::RegexSet;
@@ -42,9 +42,24 @@ impl Matcher {
             ));
         }
         let engine = match mode {
-            "fixed" => Engine::Fixed(
-                AhoCorasick::new(patterns).map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ),
+            "fixed" | "ids" => {
+                let mut builder = AhoCorasick::builder();
+                // Dense transitions speed up repeated scans. Limit their cost
+                // by bounding both the trie size and alphabet for cached matchers.
+                if mode == "ids"
+                    && patterns.iter().map(String::len).sum::<usize>() <= 32_768
+                    && patterns
+                        .iter()
+                        .all(|p| p.bytes().all(|b| b"ACGT".contains(&b)))
+                {
+                    builder.kind(Some(AhoCorasickKind::DFA));
+                }
+                Engine::Fixed(
+                    builder
+                        .build(patterns)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?,
+                )
+            }
             "regex" => Engine::Regex(
                 RegexSet::new(patterns).map_err(|e| PyValueError::new_err(e.to_string()))?,
             ),
@@ -103,13 +118,7 @@ impl Matcher {
             .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
             .collect();
         py.detach(|| {
-            if columns.is_empty()
-                || columns
-                    .iter()
-                    .any(|(offsets, _)| offsets.len() / 8 != rows.saturating_add(1))
-            {
-                return Err(PyValueError::new_err("Invalid grep column length"));
-            }
+            validate_columns(&columns, rows)?;
             // Encoded patterns are shared. Each simultaneous batch owns its scratch space.
             let mut searcher = match self.engine {
                 Engine::Fuzzy { max_n_frac, .. } => {
@@ -129,12 +138,7 @@ impl Matcher {
                     remaining == 0
                 };
                 for &(offsets, values) in &columns {
-                    let offset = |i: usize| {
-                        u64::from_ne_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize
-                    };
-                    let seq = values
-                        .get(offset(row)..offset(row + 1))
-                        .ok_or_else(|| PyValueError::new_err("Invalid grep offsets"))?;
+                    let seq = sequence(offsets, values, row)?;
                     if seq.is_empty() {
                         continue;
                     }
@@ -166,4 +170,67 @@ impl Matcher {
             Ok(result)
         })
     }
+
+    // Return Arrow LargeList<UInt32> buffers so Python never builds per-row lists.
+    fn match_ids(
+        &self,
+        py: Python<'_>,
+        columns: Vec<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)>,
+        rows: usize,
+    ) -> PyResult<(Vec<u8>, Vec<u8>)> {
+        let Engine::Fixed(ac) = &self.engine else {
+            return Err(PyValueError::new_err(
+                "Matching IDs requires fixed patterns",
+            ));
+        };
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
+            .collect();
+        validate_columns(&columns, rows)?;
+        py.detach(|| {
+            let mut offsets = Vec::with_capacity((rows + 1) * 8);
+            let mut values = Vec::new();
+            let mut seen = vec![usize::MAX; self.count];
+            let mut ids = Vec::new();
+            offsets.extend_from_slice(&0i64.to_ne_bytes());
+            for row in 0..rows {
+                ids.clear();
+                for &(starts, data) in &columns {
+                    for m in ac.find_overlapping_iter(sequence(starts, data, row)?) {
+                        let id = m.pattern();
+                        if seen[id.as_usize()] != row {
+                            seen[id.as_usize()] = row;
+                            ids.push(id.as_u32());
+                        }
+                    }
+                }
+                ids.sort_unstable();
+                for id in &ids {
+                    values.extend_from_slice(&id.to_ne_bytes());
+                }
+                offsets.extend_from_slice(&((values.len() / 4) as i64).to_ne_bytes());
+            }
+            Ok((offsets, values))
+        })
+    }
+}
+
+fn validate_columns(columns: &[(&[u8], &[u8])], rows: usize) -> PyResult<()> {
+    if columns.is_empty()
+        || columns
+            .iter()
+            .any(|(offsets, _)| offsets.len() / 8 != rows.saturating_add(1))
+    {
+        return Err(PyValueError::new_err("Invalid grep column length"));
+    }
+    Ok(())
+}
+
+fn sequence<'a>(offsets: &[u8], values: &'a [u8], row: usize) -> PyResult<&'a [u8]> {
+    let offset =
+        |i: usize| u64::from_ne_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+    values
+        .get(offset(row)..offset(row + 1))
+        .ok_or_else(|| PyValueError::new_err("Invalid grep offsets"))
 }

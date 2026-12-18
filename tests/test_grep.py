@@ -3,7 +3,12 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from binseq import grep, scan_cbq
+from binseq import (
+    count_patterns,
+    grep,
+    match_patterns,
+    scan_cbq,
+)
 
 
 def test_across_segments_and_overlaps():
@@ -205,3 +210,133 @@ def test_sequence_filter_without_index(tmp_path):
     path.write_bytes((Path(__file__).parent / "data/subset.cbq").read_bytes()[:-10])
     with pytest.raises(OSError, match="index"):
         scan_cbq(path).filter(grep("sequence_1", "CGG")).collect()
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_count_patterns_cbq(engine):
+    reads = scan_cbq("tests/data/subset.cbq")
+    targets = ["sequence_1", "sequence_2"]
+    patterns = ["CGGT", "ACGC", "CGGTATTG"]
+    # bqtools grep -x -P tests/data/subset.cbq CGGT ACGC CGGTATTG
+    expected = [("CGGT", 24395), ("ACGC", 24227), ("CGGTATTG", 16)]
+    query = reads.pipe(count_patterns, targets, patterns)
+    assert query.collect(engine=engine).rows() == expected
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_count_library(engine):
+    df = pl.DataFrame(
+        {
+            "x": ["xAAAA", "xA", None, "xAA", "x.", "xAA"],
+            "y": [b"AA", b"A", b"AAA", None, b"", b"AA"],
+            "keep": [True, True, True, True, True, False],
+        }
+    )
+    reads = df.lazy().filter("keep")
+    targets = [pl.col("x").str.slice(1), "y"]
+    patterns = pl.Series(["AA", "AAA", "AA", ".", "a", "AAAAA"])
+    names = pl.Series(list("abcdef"))
+    query = reads.pipe(count_patterns, targets, patterns, names=names)
+    result = query.collect(engine=engine)
+    assert result.schema == {
+        "name": pl.String,
+        "pattern": pl.String,
+        "count": pl.UInt64,
+    }
+    assert result.rows() == list(zip(names, patterns, [3, 2, 3, 1, 0, 0]))
+    assert query.filter(pl.col("count") > 1).select("name").collect(engine=engine)[
+        "name"
+    ].to_list() == list("abc")
+    empty = count_patterns(df.clear().lazy(), targets, patterns, names=names)
+    assert empty.collect(engine=engine)["count"].to_list() == [0] * len(patterns)
+    assert reads.pipe(count_patterns, "x", "missing", names="absent").collect(
+        engine=engine
+    ).rows() == [("absent", "missing", 0)]
+
+
+@pytest.mark.parametrize(
+    "patterns,names,error",
+    [
+        ([], None, ValueError),
+        ([""], None, ValueError),
+        (["A", None], None, TypeError),
+        ("AA", [], ValueError),
+        ("AA", [None], TypeError),
+    ],
+)
+def test_invalid_library(patterns, names, error):
+    with pytest.raises(error):
+        count_patterns(pl.LazyFrame({"x": ["A"]}), "x", patterns, names=names)
+
+
+def test_count_patterns_is_lazy():
+    calls = []
+
+    def trace(df):
+        calls.append(df.height)
+        return df
+
+    reads = pl.LazyFrame({"seq": ["AA", "CC"]}).map_batches(trace)
+    query = reads.pipe(count_patterns, "seq", ["A", "C"])
+    assert query.collect_schema() == {"pattern": pl.String, "count": pl.UInt64}
+    assert not calls
+    assert query.collect().rows() == [("A", 1), ("C", 1)]
+    assert calls == [2]
+
+
+def test_match_pattern_ids():
+    import pickle
+
+    data = pl.DataFrame(
+        {
+            "a": ["xAAAA", "xA", None, "x.", None, "x"],
+            "b": [b"AA", b"A", b"AAA", b"aa", None, b""],
+        }
+    )
+    patterns = pl.Series(["AAA", "AA", ".", "AA", "A"])
+    expr = match_patterns([pl.col("a").str.slice(1), "b"], patterns)
+    expected = [[0, 1, 3, 4], [4], [0, 1, 3, 4], [2], [], []]
+    frame = data.select(expr)
+    assert frame.schema == {"pattern_id": pl.List(pl.UInt32)}
+    assert frame["pattern_id"].to_list() == expected
+    assert data.clear().select(expr).equals(frame.clear())
+    assert (
+        data.slice(1, 3)
+        .select(pickle.loads(pickle.dumps(expr)))
+        .equals(frame.slice(1, 3))
+    )
+    with pytest.raises(ValueError):
+        match_patterns("a", [""])
+    with pytest.raises(TypeError):
+        match_patterns("a", pl.Series([None]))
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_match_pattern_grouping(engine):
+    library = pl.LazyFrame(
+        {
+            "pattern": ["CGGT", "ACGC", "A" * 200],
+            "label": ["first", "second", "missing"],
+        }
+    ).with_row_index("pattern_id")
+    targets = ["sequence_1", "sequence_2"]
+    patterns = library.collect()["pattern"]
+    reads = scan_cbq("tests/data/subset.cbq").filter(grep("sequence_1", "CGG"))
+    hits = (
+        reads.select(pl.col("record_id") % 2, match_patterns(targets, patterns))
+        .explode("pattern_id", empty_as_null=False)
+        .group_by("record_id", "pattern_id")
+        .len()
+        .group_by("pattern_id")
+        .agg(pl.col("len").sum())
+    )
+    result = (
+        library.join(hits, on="pattern_id", how="left", maintain_order="left")
+        .select("label", pl.col("len").fill_null(0))
+        .collect(engine=engine)
+    )
+    assert result["label"].to_list() == ["first", "second", "missing"]
+    assert (
+        result["len"].to_list()
+        == reads.pipe(count_patterns, targets, patterns).collect()["count"].to_list()
+    )

@@ -38,6 +38,55 @@ print(
 )
 ```
 
+## Count records per pattern
+
+Use `count_patterns` with `LazyFrame.pipe` to get one row per library entry.
+The query stays lazy, so you can filter records before counting and transform
+the result before collecting. Matching is literal and case-sensitive. As with
+`bqtools grep -x -P`, repeated hits in the same record count once per pattern
+across both mates. Duplicate entries and zero counts stay in library order.
+
+```python
+library = pl.DataFrame({"id": ["p1", "p2"], "sequence": ["CGGT", "ACGC"]})
+targets = ["sequence_1", "sequence_2"]
+counts = (
+    reads.filter(binseq.grep("sequence_1", "^CGG"))
+    .pipe(binseq.count_patterns, targets, library["sequence"], names=library["id"])
+    .collect(engine="streaming")
+)
+print(counts)  # name, pattern, count
+```
+
+## Group matches and join library metadata
+
+`match_patterns` returns one list of zero-based library row IDs per record.
+IDs appear in library order. Each ID occurs at most once, even when the same
+literal appears in both mates. Duplicate library entries have separate IDs.
+Assign IDs before matching and keep that library order for the join.
+
+```python
+indexed = library.with_row_index("pattern_id")
+hits = (
+    reads.filter(binseq.grep("sequence_1", "^CGG"))
+    .select("record_id", binseq.match_patterns(targets, indexed["sequence"]))
+    .explode("pattern_id", empty_as_null=False)
+)
+summary = (
+    indexed.lazy()
+    .join(hits.group_by("pattern_id").len(), on="pattern_id",
+          how="left", maintain_order="left")
+    .with_columns(pl.col("len").fill_null(0).alias("count"))
+    .select("id", "sequence", "count")
+)
+print(summary.collect(engine="streaming"))
+```
+
+An unmatched record produces an empty list. Exploding with
+`empty_as_null=False` skips those records. The left join restores library
+entries with zero hits. For per-sample counts, retain the sample column in
+`select` and group by both sample and pattern ID. For weighted counts,
+retain a weight column and use `.agg(pl.col("weight").sum())`.
+
 ## Development
 
 Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API
