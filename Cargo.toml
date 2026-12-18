@@ -14,4 +14,4 @@ binseq = { version = "=0.12.0", path = "../binseq" }
 pyo3 = { version = "0.25.1", features = ["extension-module"] }
 aho-corasick = "1"
 regex = "1"
-sassy = { version = "0.3.0", default-features = false }
+sassy = { version = "0.3.0", default-features = false, features = ["scalar"] }
