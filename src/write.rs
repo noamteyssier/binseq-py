@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io::Write, path::PathBuf};
+use std::{collections::HashMap, fs::File, io::Write, path::PathBuf};
 
 use binseq::{
     BinseqWriter, BinseqWriterBuilder, SequencingRecord, SequencingSegment, Tags, write::Format,
@@ -8,7 +8,6 @@ use pyo3::{
     prelude::*,
     pybacked::PyBackedBytes,
 };
-use tempfile::NamedTempFile;
 
 #[derive(FromPyObject)]
 pub struct Layout {
@@ -132,8 +131,10 @@ pub fn write(
     if !overwrite && path.try_exists()? {
         return Err(PyFileExistsError::new_err(path));
     }
-    let mut temp =
-        NamedTempFile::new_in(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = dir.unwrap_or_else(|| std::path::Path::new("."));
+    // File::create_new uses mode 0666 & !umask; NamedTempFile::new_in would force 0600.
+    let mut temp = tempfile::Builder::new().make_in(dir, |p| File::create_new(p))?;
     let mut builder = BinseqWriterBuilder::new(Format::Cbq)
         .segments(layout.segments)
         .headers(layout.headers)
@@ -152,11 +153,14 @@ pub fn write(
     py.allow_threads(|| writer.finish())
         .map_err(super::invalid)?;
     drop(writer);
+    temp.as_file().sync_all()?;
     if overwrite {
-        temp.persist(path)
+        temp.persist(&path)
     } else {
-        temp.persist_noclobber(path)
+        temp.persist_noclobber(&path)
     }
     .map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
     Ok(())
 }

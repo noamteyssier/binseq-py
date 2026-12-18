@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -102,3 +103,17 @@ else:
     )
     assert path.read_bytes() == b"old"
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_output_mode_respects_umask(tmp_path):
+    frame = pl.DataFrame({"sequence_1": ["ACGT"]})
+    path = tmp_path / "out.cbq"
+    old = os.umask(0o022)
+    try:
+        bq.write_cbq(frame, path)
+        assert path.stat().st_mode & 0o777 == 0o644
+        bq.write_cbq(frame, path, overwrite=True)
+        assert path.stat().st_mode & 0o777 == 0o644
+    finally:
+        os.umask(old)
