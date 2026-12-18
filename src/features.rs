@@ -228,7 +228,7 @@ impl FeatureScan {
         blocks: usize,
         limit: Option<usize>,
     ) -> PyResult<Option<Output>> {
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut batch = Batch {
                 columns: vec![Buffers::default(); self.plan.columns],
                 ..Default::default()
