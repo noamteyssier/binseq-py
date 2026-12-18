@@ -98,7 +98,7 @@ impl Scan {
         py: Python<'_>,
         limit: Option<usize>,
     ) -> PyResult<Option<(usize, Vec<Buffers>)>> {
-        py.allow_threads(|| {
+        py.detach(|| {
             let Some(block) = self.reader.next_block().map_err(invalid)? else {
                 return Ok(None);
             };

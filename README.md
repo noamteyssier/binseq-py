@@ -3,13 +3,13 @@
 Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (currently `dev-0.12.0`) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
 
 These experimental Python bindings read and write local CBQ files. Build from the repository
-checkout with Rust and Python 3.10+ installed.
+checkout with Rust and Python 3.11+ installed.
 
 ```sh
 cd ~/dev/binseq-py
 uv venv
 source .venv/bin/activate
-uv pip install maturin pytest
+uv pip install maturin pytest 'polars>=2.2,<2.3' 'pyarrow>=15.0.2,<27'
 maturin develop --release
 python -m pytest -q
 ```
