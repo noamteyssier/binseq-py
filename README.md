@@ -67,6 +67,36 @@ query = reads.select(binseq.count_patterns(targets, library["sequence"]))
 assert query.collect().equals(counts.drop("name"))
 ```
 
+## Group matches and join library metadata
+
+`match_patterns` returns one list of zero-based library row IDs per record.
+IDs appear in library order. Each ID occurs at most once, even when the same
+literal appears in both mates. Duplicate library entries have separate IDs.
+Assign IDs before matching and keep that library order for the join.
+
+```python
+indexed = library.with_row_index("pattern_id")
+hits = (
+    reads.filter(binseq.grep("sequence_1", "^CGG"))
+    .select("record_id", binseq.match_patterns(targets, indexed["sequence"]))
+    .explode("pattern_id", empty_as_null=False)
+)
+summary = (
+    indexed.lazy()
+    .join(hits.group_by("pattern_id").len(), on="pattern_id",
+          how="left", maintain_order="left")
+    .with_columns(pl.col("len").fill_null(0).alias("count"))
+    .select("id", "sequence", "count")
+)
+print(summary.collect(engine="streaming"))
+```
+
+An unmatched record produces an empty list. Exploding with
+`empty_as_null=False` skips those records. The left join restores library
+entries with zero hits. For per-sample counts, retain the sample column in
+`select` and group by both sample and pattern ID. For weighted counts,
+retain a weight column and use `.agg(pl.col("weight").sum())`.
+
 ## Development
 
 Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API

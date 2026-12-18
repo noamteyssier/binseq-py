@@ -14,8 +14,24 @@ def worker(mode, path, library):
     import polars as pl
 
     patterns = Path(library).read_text().splitlines()
-    source = path if mode == "native" else bq.scan_cbq(path)
-    counts = bq.count_patterns_streaming(source, "sequence_1", patterns)
+    if mode == "ids":
+        hits = (
+            bq.scan_cbq(path)
+            .select(bq.match_patterns("sequence_1", patterns))
+            .explode("pattern_id", empty_as_null=False)
+            .group_by("pattern_id")
+            .agg(pl.len().cast(pl.UInt64).alias("count"))
+        )
+        counts = (
+            pl.LazyFrame({"pattern": patterns})
+            .with_row_index("pattern_id")
+            .join(hits, on="pattern_id", how="left", maintain_order="left")
+            .select("pattern", pl.col("count").fill_null(0))
+            .collect(engine="streaming")
+        )
+    else:
+        source = path if mode == "native" else bq.scan_cbq(path)
+        counts = bq.count_patterns_streaming(source, "sequence_1", patterns)
     total = bq.inspect_cbq(path).num_records
     counts.rename({"pattern": "name"}).with_columns(
         (pl.col("count") / total).alias("frac_total")
@@ -27,7 +43,7 @@ def compare(path, library, folder):
     env = dict(os.environ, POLARS_MAX_THREADS=threads, RAYON_NUM_THREADS=threads)
     commands = {
         mode: [sys.executable, __file__, mode, path, library]
-        for mode in ("native", "lazy")
+        for mode in ("native", "lazy", "ids")
     }
     commands["cli"] = [
         os.environ.get("BQTOOLS", "bqtools"),

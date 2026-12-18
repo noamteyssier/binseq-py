@@ -19,6 +19,7 @@ Sequence features:
   `Segment.contains` features combine with `expr` into a Struct expression.
 - `scan_features` computes window features during the CBQ scan.
 - `grep` matches literal, regex or fuzzy IUPAC patterns across segments.
+- `match_patterns` returns the matching pattern IDs for each record.
 - `count_patterns` and `count_patterns_streaming` count records per literal.
 
 Writing:
@@ -76,7 +77,9 @@ requires only sequence lengths. Selecting one mate's sequence decompresses the
 sequence attribute shared by all segments and its dependencies. Only the
 requested mate is exported.
 
-The streaming reader reads compressed blocks sequentially. Rust releases the GIL
+The streaming reader combines consecutive small blocks until it reaches
+8,192 records or 8 MiB of projected values at a block boundary. A pushed
+row limit can end a batch earlier. Rust releases the GIL
 while decoding and packing Arrow-compatible column buffers. Buffers are copied
 into Python bytes and passed through PyArrow, avoiding Python objects per read.
 Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
@@ -290,7 +293,13 @@ from polars.io.plugins import register_io_source
 
 from ._expr import Feature, Segment, expr, gc_fraction, segment
 from ._features import scan_features
-from ._grep import _push_literals, count_patterns, count_patterns_streaming, grep
+from ._grep import (
+    _push_literals,
+    count_patterns,
+    count_patterns_streaming,
+    grep,
+    match_patterns,
+)
 from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
@@ -310,6 +319,7 @@ __all__ = [
     "expr",
     "gc_fraction",
     "grep",
+    "match_patterns",
     "count_patterns",
     "count_patterns_streaming",
     "Segment",

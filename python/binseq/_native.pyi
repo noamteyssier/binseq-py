@@ -59,6 +59,9 @@ class Matcher:
         inexact: bool,
         max_n_frac: float | None,
     ) -> None: ...
+    def match_ids(
+        self, columns: list[tuple[bytes, bytes]], rows: int
+    ) -> tuple[bytes, bytes]: ...
     def count_cbq(self, path: _Path, names: list[str]) -> list[int] | None: ...
     def count_records(
         self, columns: list[tuple[bytes, bytes]], rows: int

@@ -192,13 +192,71 @@ _Targets = str | pl.Expr | Sequence[str | pl.Expr]
 _Strings = str | Sequence[str] | pl.Series
 
 
-def _library(sequence, patterns, names):
+def _exact_targets(sequence, patterns):
     targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
     if not targets:
         raise ValueError("Provide at least one target")
     pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)
     if not all(isinstance(p, str) for p in pats):
         raise TypeError("Patterns must be strings")
+    return targets, (pats, "count", 0, False, None)
+
+
+class _MatchIds:
+    def __init__(self, spec):
+        self.spec = spec
+        # Avoid hashing a large pattern tuple for every streaming batch.
+        self.matcher = _compile(*spec)
+
+    def __reduce__(self):
+        return type(self), (self.spec,)
+
+    def __call__(self, series):
+        rows = len(series[0])
+        offsets, data = self.matcher.match_ids(_buffers(series), rows)
+        ids = pa.Array.from_buffers(
+            pa.uint32(), len(data) // 4, [None, pa.py_buffer(data)]
+        )
+        return pl.Series(
+            pa.Array.from_buffers(
+                pa.large_list(pa.uint32()),
+                rows,
+                [None, pa.py_buffer(offsets)],
+                children=[ids],
+            )
+        )
+
+
+def match_patterns(sequence: _Targets, patterns: _Strings) -> pl.Expr:
+    """Return the zero-based IDs of exact literal matches in each record.
+
+    IDs are positions in the supplied pattern list, in ascending order.
+    Each ID appears once per row even for repeated hits across targets.
+    Overlapping matches and duplicate library entries keep distinct IDs.
+    Null targets are skipped. A row with no matches yields an empty list.
+
+    Args:
+        sequence: One or more String or Binary columns or expressions.
+        patterns: Nonempty case-sensitive literal strings, in library order.
+
+    Returns:
+        A List(UInt32) expression named `pattern_id`. Use
+        `explode("pattern_id", empty_as_null=False)` to keep only hits.
+
+    Example:
+        >>> df = pl.DataFrame({"seq": ["AAAA", "AC", None]})
+        >>> df.select(match_patterns("seq", ["AA", "A", "AA"])).to_series().to_list()
+        [[0, 1, 2], [1], []]
+    """
+    targets, spec = _exact_targets(sequence, patterns)
+    return pl.map_batches(
+        targets, _MatchIds(spec), return_dtype=pl.List(pl.UInt32), is_elementwise=True
+    ).alias("pattern_id")
+
+
+def _library(sequence, patterns, names):
+    targets, spec = _exact_targets(sequence, patterns)
+    pats = spec[0]
     labels = {}
     if names is not None:
         ids = [names] if isinstance(names, str) else list(names)
@@ -207,7 +265,6 @@ def _library(sequence, patterns, names):
         if not all(isinstance(n, str) for n in ids):
             raise TypeError("Names must be strings")
         labels["name"] = ids
-    spec = (pats, "count", 0, False, None)
     _compile(*spec)
     return targets, spec, pl.DataFrame({**labels, "pattern": pats})
 

@@ -3,7 +3,13 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from binseq import count_patterns, count_patterns_streaming, grep, scan_cbq
+from binseq import (
+    count_patterns,
+    count_patterns_streaming,
+    grep,
+    match_patterns,
+    scan_cbq,
+)
 
 
 def test_across_segments_and_overlaps():
@@ -306,3 +312,61 @@ def test_count_path_errors(tmp_path):
         count_patterns_streaming("tests/data/subset.cbq", "sequence_3", "AA")
     with pytest.raises(FileNotFoundError):
         count_patterns_streaming(tmp_path / "missing.cbq", "sequence_1", "AA")
+
+
+def test_match_pattern_ids():
+    import pickle
+
+    data = pl.DataFrame(
+        {
+            "a": ["xAAAA", "xA", None, "x.", None, "x"],
+            "b": [b"AA", b"A", b"AAA", b"aa", None, b""],
+        }
+    )
+    patterns = pl.Series(["AAA", "AA", ".", "AA", "A"])
+    expr = match_patterns([pl.col("a").str.slice(1), "b"], patterns)
+    expected = [[0, 1, 3, 4], [4], [0, 1, 3, 4], [2], [], []]
+    frame = data.select(expr)
+    assert frame.schema == {"pattern_id": pl.List(pl.UInt32)}
+    assert frame["pattern_id"].to_list() == expected
+    assert data.clear().select(expr).equals(frame.clear())
+    assert (
+        data.slice(1, 3)
+        .select(pickle.loads(pickle.dumps(expr)))
+        .equals(frame.slice(1, 3))
+    )
+    with pytest.raises(ValueError):
+        match_patterns("a", [""])
+    with pytest.raises(TypeError):
+        match_patterns("a", pl.Series([None]))
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_match_pattern_grouping(engine):
+    library = pl.LazyFrame(
+        {
+            "pattern": ["CGGT", "ACGC", "A" * 200],
+            "label": ["first", "second", "missing"],
+        }
+    ).with_row_index("pattern_id")
+    targets = ["sequence_1", "sequence_2"]
+    patterns = library.collect()["pattern"]
+    reads = scan_cbq("tests/data/subset.cbq").filter(grep("sequence_1", "CGG"))
+    hits = (
+        reads.select(pl.col("record_id") % 2, match_patterns(targets, patterns))
+        .explode("pattern_id", empty_as_null=False)
+        .group_by("record_id", "pattern_id")
+        .len()
+        .group_by("pattern_id")
+        .agg(pl.col("len").sum())
+    )
+    result = (
+        library.join(hits, on="pattern_id", how="left", maintain_order="left")
+        .select("label", pl.col("len").fill_null(0))
+        .collect(engine=engine)
+    )
+    assert result["label"].to_list() == ["first", "second", "missing"]
+    assert (
+        result["len"].to_list()
+        == reads.select(count_patterns(targets, patterns)).collect()["count"].to_list()
+    )

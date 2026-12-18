@@ -93,17 +93,28 @@ impl Scan {
         limit: Option<usize>,
     ) -> PyResult<Option<(usize, Vec<Buffers>)>> {
         py.detach(|| {
-            let Some(block) = self.reader.next_block().map_err(invalid)? else {
-                return Ok(None);
-            };
-            let n = limit.unwrap_or(usize::MAX).min(block.num_records());
-            let mut buffers = allocate(&self.fields, n);
-            for (&field, buffer) in self.fields.iter().zip(&mut buffers) {
-                for record in block.records().take(n) {
-                    field.append(&record, buffer)?;
+            // Amortize Python and Arrow dispatch on files with tiny blocks.
+            // Keep each full block intact unless Polars pushed a row limit.
+            let limit = limit.unwrap_or(usize::MAX);
+            let mut rows = 0;
+            let mut buffers = allocate(&self.fields, 0);
+            while rows < limit.min(8192) {
+                let Some(block) = self.reader.next_block().map_err(invalid)? else {
+                    break;
+                };
+                let n = (limit - rows).min(block.num_records());
+                for (&field, buffer) in self.fields.iter().zip(&mut buffers) {
+                    for record in block.records().take(n) {
+                        field.append(&record, buffer)?;
+                    }
+                }
+                rows += n;
+                let bytes: usize = buffers.iter().map(|(_, data)| data.len()).sum();
+                if bytes >= 8 << 20 {
+                    break;
                 }
             }
-            Ok(Some((n, buffers)))
+            Ok((rows > 0).then_some((rows, buffers)))
         })
     }
 }

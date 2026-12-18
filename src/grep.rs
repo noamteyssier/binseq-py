@@ -175,6 +175,50 @@ impl Matcher {
         })
     }
 
+    // Return Arrow LargeList<UInt32> buffers so Python never builds per-row lists.
+    fn match_ids(
+        &self,
+        py: Python<'_>,
+        columns: Vec<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)>,
+        rows: usize,
+    ) -> PyResult<(Vec<u8>, Vec<u8>)> {
+        let Engine::Fixed(ac) = &self.engine else {
+            return Err(PyValueError::new_err(
+                "Matching IDs requires fixed patterns",
+            ));
+        };
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
+            .collect();
+        validate_columns(&columns, rows)?;
+        py.detach(|| {
+            let mut offsets = Vec::with_capacity((rows + 1) * 8);
+            let mut values = Vec::new();
+            let mut seen = vec![usize::MAX; self.count];
+            let mut ids = Vec::new();
+            offsets.extend_from_slice(&0i64.to_ne_bytes());
+            for row in 0..rows {
+                ids.clear();
+                for &(starts, data) in &columns {
+                    for m in ac.find_overlapping_iter(sequence(starts, data, row)?) {
+                        let id = m.pattern();
+                        if seen[id.as_usize()] != row {
+                            seen[id.as_usize()] = row;
+                            ids.push(id.as_u32());
+                        }
+                    }
+                }
+                ids.sort_unstable();
+                for id in &ids {
+                    values.extend_from_slice(&id.to_ne_bytes());
+                }
+                offsets.extend_from_slice(&((values.len() / 4) as i64).to_ne_bytes());
+            }
+            Ok((offsets, values))
+        })
+    }
+
     fn count_records(
         &self,
         py: Python<'_>,
