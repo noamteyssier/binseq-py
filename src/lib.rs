@@ -1,4 +1,5 @@
 mod grep;
+mod write;
 use std::{fs::File, path::PathBuf};
 
 use binseq::{
@@ -170,6 +171,7 @@ impl Scan {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(write::write, module)?)?;
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_class::<Scan>()
