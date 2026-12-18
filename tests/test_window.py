@@ -30,6 +30,11 @@ def reference(segment=1, offset=8, length=32, needle="ACGT"):
     )
 
 
+def features_for(segment=1, offset=8, length=32, needle="ACGT"):
+    window = bq.segment(segment).slice(offset, length)
+    return bq.expr(gc=window.gc_fraction(), hit=window.contains(needle))
+
+
 def select_hits(reads, features):
     return (
         reads.select("record_id", features.alias("features"))
@@ -72,9 +77,9 @@ def test_window_fixture(filename, segment, count, digest):
             "features": pl.Series([expected(s) for s in sequences], dtype=FEATURES),
         }
     )
-    query = reads.select("record_id", reference(segment).alias("features"))
+    query = reads.select("record_id", features_for(segment).alias("features"))
     assert_frame_equal(query.collect(), oracle, check_exact=True)
-    hits = select_hits(reads, reference(segment)).collect(engine="streaming")
+    hits = select_hits(reads, features_for(segment)).collect(engine="streaming")
     assert hits.schema == {"record_id": pl.UInt64, "gc": pl.Float64}
     assert hits.height == count
     packed = b"".join(struct.pack("<Qd", *row) for row in hits.iter_rows())
@@ -112,7 +117,7 @@ def test_boundaries(tmp_path, engine, offset, length, needle):
             )
         }
     )
-    features = reference(1, offset, length, needle).alias("features")
+    features = features_for(1, offset, length, needle).alias("features")
     file = tmp_path / "window.parquet"
     frame.write_parquet(file, row_group_size=2)
     for source in [frame.lazy(), pl.scan_parquet(file)]:
@@ -129,7 +134,7 @@ def test_boundaries(tmp_path, engine, offset, length, needle):
 
 def test_composition():
     q = bq.scan_cbq(DATA / "subset.cbq")
-    both = q.select("record_id", reference().alias("features")).unnest("features")
+    both = q.select("record_id", features_for().alias("features")).unnest("features")
     for engine in ("auto", "streaming"):
         hits = select_hits(q, reference()).collect(engine=engine)
         filtered = both.filter(pl.col("hit")).drop("hit").collect(engine=engine)
@@ -138,3 +143,39 @@ def test_composition():
             pl.col("hit").sum(), pl.col("gc").filter(pl.col("hit")).mean()
         ).collect(engine=engine)
         assert summary.row(0) == pytest.approx((len(hits), hits["gc"].mean()))
+
+
+def test_nested_slices_and_fields():
+    reads = pl.DataFrame({"sequence_2": ["AAGT.A", "", None]})
+    view = bq.segment(2).slice(1, 4).slice(1)
+    features = bq.expr(
+        schema=view.contains("."), gc=view.gc_fraction(), again=view.gc_fraction()
+    )
+    out = reads.select(features.alias("window")).unnest("window")
+    assert out.columns == ["schema", "gc", "again"]
+    assert out.rows() == [(True, 1 / 3, 1 / 3), (False, None, None), (None, None, None)]
+    empty = view.slice(5, 1).contains("A").to_polars()
+    assert reads.select(empty).to_series().to_list() == [False, False, None]
+    assert reads.select(view.slice(2, 8).contains("A").to_polars()).item(0, 0) is False
+
+
+def test_invalid_features():
+    for n in (0, -1, 256):
+        with pytest.raises(ValueError, match="segment"):
+            bq.segment(n)
+    with pytest.raises(TypeError, match="segment"):
+        bq.segment(True)
+    view = bq.segment(1)
+    for offset, length in [(-1, 1), (0, -1), (2**32, None), (0, 2**32)]:
+        with pytest.raises(ValueError, match="offset|length"):
+            view.slice(offset, length)
+    with pytest.raises(TypeError, match="offset"):
+        view.slice(1.5)
+    with pytest.raises(ValueError, match="nonempty"):
+        view.contains("")
+    with pytest.raises(TypeError, match="literal"):
+        view.contains(None)
+    with pytest.raises(ValueError, match="named feature"):
+        bq.expr()
+    with pytest.raises(TypeError, match="bad"):
+        bq.expr(bad=pl.col("sequence_1"))
