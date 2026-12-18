@@ -65,13 +65,13 @@ class Feature:
     literal: str | None = None
 
     def to_polars(self) -> pl.Expr:
-        """Lower a single feature to a standard Polars expression."""
+        """Lower a single feature to a Polars expression named gc_fraction or contains."""
         seq = pl.col(f"sequence_{self.view.number}")
         if self.view.offset or self.view.length is not None:
             seq = seq.str.slice(self.view.offset, self.view.length)
         if self.literal is None:
-            return gc_fraction(seq)
-        return seq.str.contains(self.literal, literal=True)
+            return gc_fraction(seq).alias("gc_fraction")
+        return seq.str.contains(self.literal, literal=True).alias("contains")
 
 
 def segment(number: int) -> Segment:

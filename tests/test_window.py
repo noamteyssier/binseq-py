@@ -159,6 +159,16 @@ def test_nested_slices_and_fields():
     assert reads.select(view.slice(2, 8).contains("A").to_polars()).item(0, 0) is False
 
 
+def test_single_feature_keeps_sequence_column():
+    reads = pl.DataFrame({"sequence_1": ["ACGT", "GGGG"]})
+    hit = bq.segment(1).contains("ACGT").to_polars()
+    gc = bq.segment(1).gc_fraction().to_polars()
+    out = reads.with_columns(hit, gc)
+    assert out.columns == ["sequence_1", "contains", "gc_fraction"]
+    assert out["sequence_1"].to_list() == ["ACGT", "GGGG"]
+    assert reads.select("sequence_1", gc).columns == ["sequence_1", "gc_fraction"]
+
+
 def test_invalid_features():
     for n in (0, -1, 256):
         with pytest.raises(ValueError, match="segment"):
