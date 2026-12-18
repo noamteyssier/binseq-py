@@ -1,0 +1,114 @@
+# BINSEQ for Polars
+
+Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (currently `dev-0.12.0`) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
+
+These experimental Python bindings read local CBQ files. Build from the repository
+checkout with Rust and Python 3.10+ installed.
+
+```sh
+cd ~/dev/binseq-py
+uv venv
+source .venv/bin/activate
+uv pip install maturin pytest
+maturin develop --release
+python -m pytest -q
+```
+
+## Query a CBQ file
+
+Run from the project root.
+
+```python
+import binseq
+import polars as pl
+
+reads = binseq.scan_cbq("tests/data/subset.cbq")
+print(reads.collect_schema())
+
+summary = (
+    reads.filter(pl.col("length_2") >= 75)
+    .group_by("length_1")
+    .agg(
+        pl.len().alias("pairs"),
+        binseq.gc_fraction("sequence_2").mean().alias("mean_gc"),
+    )
+)
+print(summary.explain())
+print(summary.collect())
+```
+
+`scan_cbq` reads the file header and metadata to discover the schema. Each
+execution opens a new reader. `read_cbq` eagerly collects the entire file.
+`gc_fraction` builds a Polars expression and accepts a column name or expression.
+It counts G and C case-insensitively, includes ambiguous bases in the denominator,
+and returns null for an empty read. The example averages per-read fractions.
+
+## Schema
+
+One row represents one CBQ record. Segment suffixes start at 1 in file order.
+A pair stays on one row, and additional segments use suffixes 3, 4, and so on.
+
+| Column | Polars type | Meaning |
+| --- | --- | --- |
+| record_id | UInt64 | Zero-based position in this CBQ file |
+| flag | UInt64 | Record flag, when stored |
+| length_1 | UInt32 | Base count from sequence lengths |
+| sequence_1 | String | Decoded sequence, expected to be ASCII |
+| quality_1 | Binary | Quality bytes as stored, when present |
+| header_1 | Binary | Header bytes as stored, when present |
+| tags | Binary | Raw SAM/BAM auxiliary bytes, empty for untagged records |
+
+## How the scan works
+
+Polars sends the projected columns to the Python I/O plugin. The PyO3 extension
+maps them to CBQ attributes and calls `Reader::set_decode`. A length histogram
+requires only sequence lengths. Selecting one mate's sequence decompresses the
+sequence attribute shared by all segments and its dependencies. Only the
+requested mate is exported.
+
+The streaming reader reads compressed blocks sequentially. Rust releases the GIL
+while decoding and packing Arrow-compatible column buffers. Buffers are copied
+into Python bytes and passed through PyArrow, avoiding Python objects per read.
+Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
+the scan early, which also skips validation of the remaining blocks and trailer.
+
+This prototype has no block pruning by predicate, parallel decoder, or zero-copy
+handoff from CBQ. The Polars I/O plugin interface is unstable, so the dependency
+range targets the tested 2.2 series.
+
+## Compose grep expressions
+
+`grep` returns a Polars Boolean expression. Each call compiles a set of
+patterns for one or more target columns. Use separate calls for different
+targets, search windows, or edit budgets.
+
+```python
+from binseq import grep
+
+r1 = grep("sequence_1", "CGGTATTG", max_edits=1)
+r2 = grep("sequence_2", "ACGCGGTT", max_edits=1)
+prefix = grep(pl.col("sequence_1").str.slice(0, 12), "^CGG[TA]")
+either = grep(["sequence_1", "sequence_2"], ["CGGT", "ACGC"], how="any")
+
+print(reads.filter(r1 & r2).select(pl.len()).collect())  # 283 pairs
+print(reads.filter((prefix | r2) & ~r1).select("record_id").head(5).collect())
+print(reads.select(either.sum().alias("hits"), either.mean().alias("fraction")).collect())
+```
+
+- The default `how="all"` requires every pattern to occur somewhere in the row.
+  Different segments may satisfy different patterns. A single match cannot cross
+  a segment boundary. Empty and null targets are skipped.
+- Auto mode uses Aho-Corasick for uppercase ACGT literals and Rust byte regexes
+  otherwise. Set `mode="fixed"` to search literal text including punctuation.
+  Binary headers are supported, for example `grep("header_1", "^LH00181:")`.
+  Use `rc=True` to reverse complement uppercase ACGT patterns before searching.
+- Setting `max_edits` selects Sassy's forward IUPAC matcher. Explicit
+  `mode="fuzzy"` defaults to one edit. Each set needs equal-length patterns
+  of 1–64 bases with fewer edits than bases. Use separate expressions for
+  different lengths. Set `inexact=True` to skip zero-cost hits or override
+  the default `max_n_frac` of edits divided by pattern length.
+- The Python adapter uses Polars `map_batches` and copies Arrow buffers into
+  bytes. Rust releases the GIL, scans the batch, and returns a packed Boolean
+  bitmap. The process caches up to 32 compiled pattern sets. Separate calls
+  can make separate passes over the same column. Results indicate presence
+  per record and do not include alignment coordinates or hit multiplicity.

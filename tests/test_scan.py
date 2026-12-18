@@ -1,0 +1,92 @@
+import gzip
+from collections import Counter
+from pathlib import Path
+
+import polars as pl
+import pytest
+from polars.testing import assert_frame_equal
+
+import binseq
+
+DATA = Path(__file__).resolve().parent / "data"
+CBQ = DATA / "subset.cbq"
+
+
+def fastq(mate):
+    with gzip.open(DATA / f"subset_R{mate}.fastq.gz") as stream:
+        for header, sequence, _, quality in zip(*[iter(stream)] * 4, strict=True):
+            yield header[1:-1], sequence[:-1].decode(), quality[:-1]
+
+
+def test_paired_fastq_roundtrip():
+    frame = binseq.read_cbq(CBQ)
+    assert frame["record_id"].to_list() == list(range(frame.height))
+    for mate in (1, 2):
+        assert frame[f"sequence_{mate}"].str.len_bytes().equals(frame[f"length_{mate}"])
+    # The two fixtures differ in block order. Preserve multiplicity and pairing.
+    expected = Counter(a + b for a, b in zip(fastq(1), fastq(2), strict=True))
+    columns = [f"{field}_{i}" for i in (1, 2) for field in ("header", "sequence", "quality")]
+    assert Counter(frame.select(columns).iter_rows()) == expected
+
+
+def test_lazy_projection(monkeypatch):
+    projected = []
+    native = binseq._Scan
+
+    class Trace:
+        def __init__(self, path):
+            self.reader = native(path)
+
+        def __getattr__(self, name):
+            return getattr(self.reader, name)
+
+        def project(self, names):
+            projected.append(names)
+            self.reader.project(names)
+
+    monkeypatch.setattr(binseq, "_Scan", Trace)
+    q = binseq.scan_cbq(CBQ).select(pl.col("length_2").mean())
+    assert projected == []
+    assert q.collect().item() == 90
+    assert projected == [["length_2"]]
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_filters_and_limits(engine):
+    q = binseq.scan_cbq(CBQ)
+    predicate = pl.col("record_id") % 7 == 0
+    for query, count in [
+        (q.head(1000).filter(predicate), 143),
+        (q.filter(predicate).head(1000), 1000),
+    ]:
+        result = query.select("record_id", "length_2").collect(engine=engine)
+        assert result["record_id"].to_list() == [7 * i for i in range(count)]
+    assert q.head(0).collect(engine=engine).schema == q.collect_schema()
+    assert q.select(pl.len()).collect(engine=engine).item() == 24893
+    filtered = q.filter(pl.col("sequence_1").str.starts_with("CG")).select("header_2")
+    expected = q.collect().filter(pl.col("sequence_1").str.starts_with("CG")).select("header_2")
+    assert_frame_equal(filtered.collect(engine=engine), expected)
+
+
+def test_invalid_file(tmp_path):
+    path = tmp_path / "bad.cbq"
+    path.write_bytes(b"invalid")
+    with pytest.raises(OSError):
+        binseq.scan_cbq(path)
+
+
+def test_gc_fraction():
+    reads = pl.DataFrame({"seq": ["GCAN", "gc", "", None]})
+    assert reads.select(binseq.gc_fraction("seq")).to_series().to_list() == [
+        0.5, 1.0, None, None
+    ]
+    q = binseq.scan_cbq(CBQ).select(binseq.gc_fraction(pl.col("sequence_1")))
+    assert q.head(1).collect().item() == pytest.approx(13 / 28)
+
+
+def test_v2_tags_and_absent_quality():
+    reads = binseq.scan_cbq(DATA / "launch-v2.cbq")
+    assert "quality_1" not in reads.collect_schema()
+    assert reads.select("record_id", "sequence_1", "header_1", "tags").collect().rows() == [
+        (i, "ACTNG!", b"read", b"CBZACGT\x00") for i in range(6)
+    ]

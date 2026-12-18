@@ -1,0 +1,76 @@
+from collections.abc import Sequence
+from functools import lru_cache, partial
+from typing import Literal
+
+import polars as pl
+import pyarrow as pa
+
+from ._native import Matcher
+
+
+@lru_cache(maxsize=32)
+def _compile(patterns, mode, edits, inexact, max_n_frac):
+    return Matcher(patterns, mode, edits, inexact, max_n_frac)
+
+
+def _evaluate(series, *, spec, match_any):
+    columns = []
+    rows = len(series[0])
+    for column in series:
+        if column.dtype not in (pl.String, pl.Binary):
+            raise TypeError("grep expects String or Binary columns")
+        array = column.fill_null("" if column.dtype == pl.String else b"").to_arrow()
+        # Slices can refer to much larger parent buffers. Rebase their offsets.
+        if array.offset or len(array.buffers()[1]) != (rows + 1) * 8:
+            array = pa.concat_arrays([array])
+        _, offsets, data = array.buffers()
+        columns.append((bytes(offsets), bytes(data)))
+    bitmap = _compile(*spec).evaluate(columns, rows, match_any)
+    return pl.Series(pa.Array.from_buffers(pa.bool_(), rows, [None, pa.py_buffer(bitmap)]))
+
+
+def grep(
+    sequence: str | pl.Expr | Sequence[str | pl.Expr],
+    patterns: str | Sequence[str],
+    *,
+    how: Literal["all", "any"] = "all",
+    mode: Literal["auto", "fixed", "regex", "fuzzy"] = "auto",
+    max_edits: int | None = None,
+    inexact: bool = False,
+    max_n_frac: float | None = None,
+    rc: bool = False,
+) -> pl.Expr:
+    """Match patterns across one or more columns, returning a boolean expression.
+
+    Each pattern can hit a different segment. Null and empty segments are skipped.
+    By default uppercase ACGT patterns are literal, other patterns are regexes,
+    and setting max_edits selects Sassy IUPAC edit-distance matching.
+    """
+    targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
+    pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)
+    if not targets or how not in ("any", "all"):
+        raise ValueError("Provide a target and set how to 'any' or 'all'")
+    if not all(isinstance(p, str) for p in pats):
+        raise TypeError("Patterns must be strings")
+    dna = all(set(p) <= set("ACGT") for p in pats)
+    if mode == "auto":
+        mode = "fuzzy" if max_edits is not None else "fixed" if dna else "regex"
+    if mode != "fuzzy" and (max_edits is not None or inexact or max_n_frac is not None):
+        raise ValueError("Edit distance options require fuzzy matching")
+    if rc:
+        if not dna or mode == "regex":
+            raise ValueError("rc requires literal uppercase ACGT patterns")
+        complement = str.maketrans("ACGT", "TGCA")
+        pats = tuple(p.translate(complement)[::-1] for p in pats)
+    if max_edits is not None and max_edits < 0:
+        raise ValueError("max_edits must be nonnegative")
+    if max_edits is None:
+        max_edits = 1 if mode == "fuzzy" else 0
+    spec = (pats, mode, max_edits, inexact, max_n_frac)
+    _compile(*spec)  # Validate before scanning. Keep the expression serializable.
+    return pl.map_batches(
+        targets,
+        partial(_evaluate, spec=spec, match_any=how == "any"),
+        return_dtype=pl.Boolean,
+        is_elementwise=True,
+    )
