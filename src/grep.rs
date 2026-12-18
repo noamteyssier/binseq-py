@@ -102,7 +102,7 @@ impl Matcher {
             .iter()
             .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
             .collect();
-        py.allow_threads(|| {
+        py.detach(|| {
             if columns.is_empty()
                 || columns
                     .iter()

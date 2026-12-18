@@ -147,11 +147,10 @@ pub fn write(
     let mut start = 0;
     for batch in batches.try_iter()? {
         let (rows, columns): (usize, Columns) = batch?.extract()?;
-        py.allow_threads(|| layout.push(&mut writer, &columns, rows, start))?;
+        py.detach(|| layout.push(&mut writer, &columns, rows, start))?;
         start += rows;
     }
-    py.allow_threads(|| writer.finish())
-        .map_err(super::invalid)?;
+    py.detach(|| writer.finish()).map_err(super::invalid)?;
     drop(writer);
     temp.as_file().sync_all()?;
     if overwrite {
