@@ -1,5 +1,6 @@
 mod features;
 mod fetch;
+mod filtered;
 mod grep;
 mod write;
 use std::{fs::File, path::PathBuf};
@@ -189,6 +190,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write::write, module)?)?;
     module.add_class::<features::FeatureScan>()?;
     module.add_class::<features::OrderedScan>()?;
+    module.add_class::<filtered::FilteredScan>()?;
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(fetch::fetch, module)?)?;

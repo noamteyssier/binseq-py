@@ -14,5 +14,6 @@ binseq = { version = "=0.12.0", path = "../binseq" }
 pyo3 = { version = "0.27", features = ["extension-module"] }
 aho-corasick = "1"
 regex = "1"
+rayon = "1"
 sassy = { version = "0.3.0", default-features = false }
 tempfile = "3.27.0"

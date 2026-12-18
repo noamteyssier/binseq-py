@@ -14,6 +14,14 @@ def _compile(patterns, mode, edits, inexact, max_n_frac):
 
 
 def _evaluate(series, *, spec, match_any):
+    # A single literal can search Polars chunks without copying Arrow buffers.
+    patterns, mode, *_ = spec
+    if mode == "fixed" and len(patterns) == len(series) == 1:
+        column = series[0]
+        if column.dtype == pl.String:
+            return column.str.contains(patterns[0], literal=True).fill_null(False)
+        if column.dtype == pl.Binary:
+            return column.bin.contains(patterns[0].encode()).fill_null(False)
     columns = []
     rows = len(series[0])
     for column in series:
@@ -53,7 +61,7 @@ def grep(
         patterns: One or more patterns.
         how: `"all"` requires every pattern in the row, `"any"` one or more.
         mode: `"auto"` picks `"fuzzy"` when `max_edits` is set, `"fixed"`
-            (Aho-Corasick) for uppercase ACGT patterns, and `"regex"` (Rust
+            for uppercase ACGT patterns, and `"regex"` (Rust
             byte regex) otherwise.
         max_edits: Edit budget for fuzzy IUPAC matching with Sassy. Defaults
             to 1 in fuzzy mode. Fuzzy patterns must have equal lengths of

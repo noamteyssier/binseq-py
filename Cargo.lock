@@ -54,6 +54,7 @@ dependencies = [
  "aho-corasick",
  "binseq",
  "pyo3",
+ "rayon",
  "regex",
  "sassy",
  "tempfile",
