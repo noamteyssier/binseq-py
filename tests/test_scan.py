@@ -99,3 +99,41 @@ def test_v2_tags_and_absent_quality():
     assert reads.select(
         "record_id", "sequence_1", "header_1", "tags"
     ).collect().rows() == [(i, "ACTNG!", b"read", b"CBZACGT\x00") for i in range(6)]
+
+
+@pytest.mark.parametrize(
+    "name,version,count", [("subset.cbq", 1, 24893), ("launch-v2.cbq", 2, 6)]
+)
+def test_inspect(name, version, count):
+    path = DATA / name
+    info = binseq.inspect_cbq(str(path))
+    frame = binseq.read_cbq(path)
+    assert info.version == version
+    assert info.num_records == count == frame.height
+    assert info.num_segments == len(frame.select("^sequence_.*$").columns)
+    assert info.has_flags == ("flag" in frame)
+    assert info.has_headers == ("header_1" in frame)
+    assert info.has_qualities == ("quality_1" in frame)
+    assert info.num_blocks > 0
+    if version == 2:
+        assert info.num_blocks == 2
+
+
+def test_inspect_requires_index(tmp_path):
+    path = tmp_path / "truncated.cbq"
+    path.write_bytes(CBQ.read_bytes()[:-10])
+    with pytest.raises(OSError):
+        binseq.inspect_cbq(path)
+
+
+def test_inspect_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        binseq.inspect_cbq(tmp_path / "missing.cbq")
+
+
+def test_inspect_ignores_block_size_cap(tmp_path):
+    data = bytearray(CBQ.read_bytes())
+    data[24:32] = (1 << 62).to_bytes(8, "little")  # header block_size
+    path = tmp_path / "huge_block.cbq"
+    path.write_bytes(data)
+    assert binseq.inspect_cbq(path).num_records == 24893

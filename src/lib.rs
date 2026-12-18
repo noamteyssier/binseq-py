@@ -171,5 +171,34 @@ impl Scan {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<grep::Matcher>()?;
+    module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_class::<Scan>()
+}
+
+#[pyfunction]
+fn inspect(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+    use binseq::cbq::MmapReader;
+    use pyo3::types::PyDict;
+    // Open first so a missing file raises FileNotFoundError, like `scan_cbq`.
+    File::open(&path)?;
+    // No block is decoded, so the block-size cap (a decode-memory bound) does not apply.
+    // ponytail: mmap, so a file truncated mid-inspect can SIGBUS; binseq has no public
+    // `Read + Seek` index loader (`IndexHeader::decode` is crate-private). Don't modify
+    // the file while inspecting it.
+    let reader = MmapReader::with_max_block_size(path, u64::MAX).map_err(invalid)?;
+    let header = reader.header();
+    let info = PyDict::new(py);
+    info.set_item("version", header.version)?;
+    info.set_item("num_segments", header.num_segments())?;
+    info.set_item("has_headers", header.has_headers())?;
+    info.set_item("has_qualities", header.has_qualities())?;
+    info.set_item("has_flags", header.has_flags())?;
+    info.set_item("num_records", reader.num_records())?;
+    info.set_item("num_blocks", reader.num_blocks())?;
+    let metadata = PyDict::new(py);
+    for (key, value) in reader.metadata().iter() {
+        metadata.set_item(key, value)?;
+    }
+    info.set_item("metadata", metadata)?;
+    Ok(info)
 }
