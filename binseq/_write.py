@@ -2,9 +2,12 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
+
+from ._native import write as _write
 
 
 @dataclass(frozen=True)
@@ -79,3 +82,32 @@ def buffers(frame: pl.DataFrame, start: int):
             _, offsets, data = array.buffers()
             columns[name] = (bytes(offsets), bytes(data))
     return columns
+
+
+def _batches(frames, schema):
+    start = 0
+    for frame in frames:
+        if frame.schema != schema:
+            raise ValueError(f"CBQ schema changed at row {start}")
+        if frame.height:
+            yield frame.height, buffers(frame, start)
+            start += frame.height
+
+
+def write_cbq(
+    frame: pl.DataFrame,
+    path: str | Path,
+    *,
+    metadata: Mapping[str, str] | None = None,
+    overwrite: bool = False,
+) -> None:
+    """Write a DataFrame to a local CBQ v2 file in row order."""
+    schema = frame.schema
+    fields = layout(schema)
+    _write(
+        Path(path).absolute(),
+        fields,
+        metadata_items(metadata, fields.segments),
+        overwrite,
+        _batches(frame.iter_slices(8192), schema),
+    )

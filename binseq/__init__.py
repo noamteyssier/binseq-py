@@ -1,4 +1,4 @@
-"""Read local CBQ files with Polars."""
+"""Read and write local CBQ files with Polars."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,8 +10,17 @@ from polars.io.plugins import register_io_source
 from ._grep import grep
 from ._native import Scan as _Scan
 from ._native import inspect as _inspect
+from ._write import write_cbq
 
-__all__ = ["CbqInfo", "inspect_cbq", "scan_cbq", "read_cbq", "gc_fraction", "grep"]
+__all__ = [
+    "write_cbq",
+    "CbqInfo",
+    "inspect_cbq",
+    "scan_cbq",
+    "read_cbq",
+    "gc_fraction",
+    "grep",
+]
 
 _TYPES = {
     "u64": (pl.UInt64, pa.uint64()),

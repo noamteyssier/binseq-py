@@ -2,7 +2,7 @@
 
 Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (currently `dev-0.12.0`) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
 
-These experimental Python bindings read local CBQ files. Build from the repository
+These experimental Python bindings read and write local CBQ files. Build from the repository
 checkout with Rust and Python 3.10+ installed.
 
 ```sh
@@ -136,3 +136,16 @@ Metadata is an explicit string mapping. Copy `inspect_cbq(path).metadata`
 and remove stale statistics after filtering. Update zero-based labels
 such as `segment.0` when selecting or reordering segments. Numeric labels
 outside the output segment range are rejected.
+
+## Write a DataFrame
+
+```python
+sample = reads.filter(r1 & r2).head(100).collect()
+binseq.write_cbq(sample, "sample.cbq", metadata={"sample": "hits"})
+```
+
+Sequences must be ASCII. BINSEQ normalizes lowercase a/c/g/t to uppercase.
+Empty sequences are allowed and each quality must match its sequence length.
+Supply valid SAM/BAM auxiliary bytes for tags. Output uses CBQ v2 and the
+upstream codec defaults. The writer finishes the index in a temporary sibling
+file before publishing. To replace an existing file pass `overwrite=True`.
