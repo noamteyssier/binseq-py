@@ -23,3 +23,6 @@ Each row gives the arguments after `bqtools grep -C tests/data/subset.cbq`.
 | `-z -k 1 --max-n-frac 0 CGGTATTG` | 383 |
 | `-z -k 1 CGGTATTG ACGCGGTT` | 376 |
 | `-z -k 1 -e 1:CGGTATTG -e 2:ACGCGGTT` | 283 |
+
+`invalid-utf8.cbq` has three one-segment records, `ACGT`, `AC\xffT` and `GGCC`,
+written with the BINSEQ Rust writer (the Python writer rejects non-ASCII).

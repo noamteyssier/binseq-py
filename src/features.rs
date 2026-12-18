@@ -3,7 +3,7 @@
 mod ordered;
 pub use ordered::OrderedScan;
 
-use std::{fs::File, path::PathBuf};
+use std::{fmt, fs::File, path::PathBuf};
 
 use binseq::{
     BinseqRecord,
@@ -12,6 +12,28 @@ use binseq::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{Buffers, invalid};
+
+// Marks invalid UTF-8 inside the io::Error that binseq's parallel reader
+// propagates, so both scan paths can raise ValueError rather than OSError.
+#[derive(Debug)]
+struct InvalidUtf8(String);
+
+impl fmt::Display for InvalidUtf8 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidUtf8 {}
+
+fn scan_error(err: binseq::Error) -> PyErr {
+    match err {
+        binseq::Error::IoError(e) if e.get_ref().is_some_and(|r| r.is::<InvalidUtf8>()) => {
+            PyValueError::new_err(e.to_string())
+        }
+        err => invalid(err),
+    }
+}
 
 // One-based segment, character offset, optional length, optional search literal.
 // No literal denotes GC. Duplicate requests are coalesced by the Python planner.
@@ -139,7 +161,7 @@ impl Plan {
         }
     }
 
-    fn evaluate(&self, record: impl BinseqRecord, batch: &mut Batch) -> std::io::Result<()> {
+    fn evaluate(&self, record: impl BinseqRecord, batch: &mut Batch) -> binseq::Result<()> {
         let mut keep = true;
         let mut predicate = self.predicate.as_deref();
         for segment in &self.segments {
@@ -147,11 +169,11 @@ impl Plan {
             let sequence = std::str::from_utf8(record.seg_seq(segment.index)).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!(
+                    InvalidUtf8(format!(
                         "invalid UTF-8 in sequence_{} at record {}",
                         segment.index + 1,
                         record.index()
-                    ),
+                    )),
                 )
             })?;
             if !keep {
@@ -262,7 +284,7 @@ impl FeatureScan {
                     break;
                 };
                 for record in block.records() {
-                    self.plan.evaluate(record, &mut batch)?;
+                    self.plan.evaluate(record, &mut batch).map_err(scan_error)?;
                     if batch.rows == limit {
                         break 'blocks;
                     }

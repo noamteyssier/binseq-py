@@ -123,7 +123,7 @@ impl OrderedScan {
             self.reader
                 .clone()
                 .process_parallel_range(worker, self.threads, self.start..end)
-                .map_err(invalid)?;
+                .map_err(scan_error)?;
             self.start = end;
             self.block = stop;
             let mut results = completed.into_inner().unwrap();

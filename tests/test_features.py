@@ -236,3 +236,13 @@ def test_parallel_input_empty_and_clustered(tmp_path):
 def test_invalid_thread_count():
     with pytest.raises(ValueError, match="threads"):
         bq.scan_features(PAIRED, {}, threads=0)
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_invalid_utf8_sequence_is_value_error(threads):
+    # The Python writer only accepts ASCII, so this fixture has raw 0xff bytes.
+    q = bq.scan_features(
+        DATA / "invalid-utf8.cbq", {"gc": bq.segment(1).gc_fraction()}, threads=threads
+    )
+    with pytest.raises(ValueError, match="invalid UTF-8 in sequence_1 at record 1"):
+        q.collect()
