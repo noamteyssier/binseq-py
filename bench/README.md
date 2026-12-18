@@ -130,3 +130,17 @@ For in32.cbq, sequence lengths, packed bases and non-ACGT positions occupied
 Exporting IDs and the first mate requires 35,051,120 bytes, including
 large-binary offsets. Projecting only the 51,008 hits exports 816,128
 bytes. Both still decode the shared sequence attribute.
+
+## Sparse retrieval
+
+Run `POLARS_MAX_THREADS=4 python bench/fetch.py in128.cbq` against a file
+made from 128 copies of subset.cbq. The script verifies identical ID and
+sequence columns, then reports median wall time over five warm calls.
+The scan baseline applies a Polars membership filter over the projected
+file. Both cases use 512 ascending unique IDs.
+
+On Linux x86-64 with a local CPython 3.13 release wheel and 3,186,304
+records across 885 blocks, the middle cluster took 0.245 ms with fetch
+and 282.249 ms with scan. Evenly spaced IDs took 62.419 ms with fetch
+and 293.985 ms with scan. These measurements include Python conversion.
+The benefit depends on how many blocks the selection touches.

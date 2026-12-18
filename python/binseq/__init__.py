@@ -1,6 +1,8 @@
 """Read and write local CBQ files with Polars."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
+from operator import index
 from pathlib import Path
 
 import polars as pl
@@ -11,6 +13,7 @@ from ._expr import expr, gc_fraction, segment
 from ._features import scan_features
 from ._grep import grep
 from ._native import Scan as _Scan
+from ._native import fetch as _fetch
 from ._native import inspect as _inspect
 from ._write import sink_cbq, write_cbq
 
@@ -22,6 +25,7 @@ __all__ = [
     "scan_cbq",
     "scan_features",
     "read_cbq",
+    "fetch_cbq",
     "segment",
     "expr",
     "gc_fraction",
@@ -37,6 +41,52 @@ _TYPES = {
 }
 
 
+def _frame(schema, size, buffers):
+    columns = []
+    for (name, kind), (offsets, data) in zip(schema, buffers, strict=True):
+        dtype, arrow_type = _TYPES[kind]
+        parts = [None]
+        if offsets is not None:
+            parts.append(pa.py_buffer(offsets))
+        parts.append(pa.py_buffer(data))
+        array = pa.Array.from_buffers(arrow_type, size, parts)
+        columns.append(pl.Series(name, array).cast(dtype))
+    return pl.DataFrame(columns) if columns else pl.DataFrame(height=size)
+
+
+def fetch_cbq(
+    path: str | Path,
+    record_ids: Iterable[int],
+    *,
+    columns: Iterable[str] | None = None,
+) -> pl.DataFrame:
+    """Fetch zero-based record IDs in request order, retaining duplicates.
+
+    IDs refer to this exact file revision. Each selected block is decoded
+    once with the requested projection. Invalid IDs raise IndexError.
+    """
+    if isinstance(record_ids, (str, bytes)):
+        raise TypeError("record_ids must be an iterable of integers")
+    ids = []
+    for value in record_ids:
+        if isinstance(value, bool):
+            raise TypeError("record_ids must be integers, not booleans")
+        record_id = index(value)
+        if not 0 <= record_id < 1 << 64:
+            raise IndexError(f"record_id {record_id} outside UInt64 range")
+        ids.append(record_id)
+    if isinstance(columns, (str, bytes)):
+        raise TypeError("columns must be an iterable of column names")
+    names = None if columns is None else list(columns)
+    if names is not None and len(set(names)) != len(names):
+        raise ValueError("Duplicate CBQ columns")
+    schema, buffers, size, order = _fetch(Path(path), ids, names)
+    if not schema:
+        return pl.DataFrame(height=len(ids))
+    frame = _frame(schema, size, buffers)
+    return frame[order] if order else frame
+
+
 def scan_cbq(path: str | Path) -> pl.LazyFrame:
     """Scan a local CBQ file lazily, keeping all segments of a record on one row."""
     path = Path(path).absolute()
@@ -48,6 +98,7 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
         reader = _Scan(path)
         names = list(schema) if with_columns is None else with_columns
         reader.project(names)
+        selected = [(name, fields[name]) for name in names]
         while n_rows is None or n_rows > 0:
             batch = reader.next_batch(n_rows)
             if batch is None:
@@ -55,16 +106,7 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
             size, buffers = batch
             if n_rows is not None:
                 n_rows -= size
-            columns = []
-            for name, (offsets, data) in zip(names, buffers, strict=True):
-                dtype, arrow_type = _TYPES[fields[name]]
-                parts = [None]
-                if offsets is not None:
-                    parts.append(pa.py_buffer(offsets))
-                parts.append(pa.py_buffer(data))
-                array = pa.Array.from_buffers(arrow_type, size, parts)
-                columns.append(pl.Series(name, array).cast(dtype))
-            frame = pl.DataFrame(columns) if columns else pl.DataFrame(height=size)
+            frame = _frame(selected, size, buffers)
             yield frame if predicate is None else frame.filter(predicate)
 
     return register_io_source(

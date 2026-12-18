@@ -1,11 +1,12 @@
 mod features;
+mod fetch;
 mod grep;
 mod write;
 use std::{fs::File, path::PathBuf};
 
 use binseq::{
     BinseqRecord,
-    cbq::{Attribute, AttributeSet, Reader},
+    cbq::{Attribute, AttributeSet, FileHeader, Reader},
 };
 use pyo3::{
     exceptions::{PyOSError, PyValueError},
@@ -70,26 +71,17 @@ impl Scan {
     }
 
     fn schema(&self) -> Vec<(String, &'static str)> {
-        self.columns()
+        columns(self.reader.header())
             .into_iter()
             .map(|(name, field)| (name, field.dtype()))
             .collect()
     }
 
     fn project(&mut self, names: Vec<String>) -> PyResult<()> {
-        let columns = self.columns();
-        self.fields = names
-            .iter()
-            .map(|name| {
-                columns
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, field)| *field)
-                    .ok_or_else(|| PyValueError::new_err(format!("Unknown CBQ column {name}")))
-            })
-            .collect::<PyResult<_>>()?;
-        let attrs: Vec<_> = self.fields.iter().map(|field| field.attribute()).collect();
-        self.reader.set_decode(AttributeSet::new(&attrs));
+        let columns = columns(self.reader.header());
+        let (fields, attrs) = projection(&columns, &names)?;
+        self.fields = fields;
+        self.reader.set_decode(attrs);
         Ok(())
     }
 
@@ -104,69 +96,91 @@ impl Scan {
                 return Ok(None);
             };
             let n = limit.unwrap_or(usize::MAX).min(block.num_records());
-            let mut buffers = Vec::with_capacity(self.fields.len());
-            for &field in &self.fields {
-                let records = block.records().take(n);
-                let mut data = Vec::new();
-                let mut offsets = None;
-                match field {
-                    Field::RecordId => data.extend(records.flat_map(|r| r.index().to_ne_bytes())),
-                    Field::Length(i) => {
-                        data.extend(records.flat_map(|r| (r.seg_len(i) as u32).to_ne_bytes()))
-                    }
-                    Field::Flag => {
-                        for record in records {
-                            let flag = record
-                                .flag()
-                                .ok_or_else(|| PyValueError::new_err("Missing CBQ flag"))?;
-                            data.extend_from_slice(&flag.to_ne_bytes());
-                        }
-                    }
-                    _ => {
-                        let mut starts = Vec::with_capacity((n + 1) * 8);
-                        starts.extend_from_slice(&0i64.to_ne_bytes());
-                        for record in records {
-                            let bytes = match field {
-                                Field::Sequence(i) => record.seg_seq(i),
-                                Field::Quality(i) => record.seg_qual(i),
-                                Field::Header(i) => record.seg_header(i),
-                                Field::Tags => record.tags().as_bytes(),
-                                _ => unreachable!(),
-                            };
-                            data.extend_from_slice(bytes);
-                            starts.extend_from_slice(&(data.len() as i64).to_ne_bytes());
-                        }
-                        offsets = Some(starts);
-                    }
+            let mut buffers = allocate(&self.fields, n);
+            for (&field, buffer) in self.fields.iter().zip(&mut buffers) {
+                for record in block.records().take(n) {
+                    field.append(&record, buffer)?;
                 }
-                buffers.push((offsets, data));
             }
             Ok(Some((n, buffers)))
         })
     }
 }
 
-impl Scan {
-    fn columns(&self) -> Vec<(String, Field)> {
-        use Field::*;
-        let h = self.reader.header();
-        let mut cols = vec![("record_id".into(), RecordId)];
-        if h.has_flags() {
-            cols.push(("flag".into(), Flag));
+fn columns(h: &FileHeader) -> Vec<(String, Field)> {
+    use Field::*;
+
+    let mut cols = vec![("record_id".into(), RecordId)];
+    if h.has_flags() {
+        cols.push(("flag".into(), Flag));
+    }
+    for i in 0..h.num_segments() {
+        let mut add = |name: &str, attr| cols.push((format!("{name}_{}", i + 1), attr));
+        add("length", Length(i));
+        add("sequence", Sequence(i));
+        if h.has_qualities() {
+            add("quality", Quality(i));
         }
-        for i in 0..h.num_segments() {
-            let mut add = |name: &str, attr| cols.push((format!("{name}_{}", i + 1), attr));
-            add("length", Length(i));
-            add("sequence", Sequence(i));
-            if h.has_qualities() {
-                add("quality", Quality(i));
-            }
-            if h.has_headers() {
-                add("header", Header(i));
-            }
+        if h.has_headers() {
+            add("header", Header(i));
         }
-        cols.push(("tags".into(), Tags));
-        cols
+    }
+    cols.push(("tags".into(), Tags));
+    cols
+}
+
+fn projection(
+    columns: &[(String, Field)],
+    names: &[String],
+) -> PyResult<(Vec<Field>, AttributeSet)> {
+    let fields: Vec<Field> = names
+        .iter()
+        .map(|name| {
+            columns
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, field)| *field)
+                .ok_or_else(|| PyValueError::new_err(format!("Unknown CBQ column {name}")))
+        })
+        .collect::<PyResult<_>>()?;
+    let attrs: Vec<_> = fields.iter().map(|field| field.attribute()).collect();
+    Ok((fields, AttributeSet::new(&attrs)))
+}
+
+fn allocate(fields: &[Field], n: usize) -> Vec<Buffers> {
+    fields
+        .iter()
+        .map(|field| match field {
+            Field::RecordId | Field::Flag => (None, Vec::with_capacity(n * 8)),
+            Field::Length(_) => (None, Vec::with_capacity(n * 4)),
+            _ => {
+                let mut offsets = Vec::with_capacity((n + 1) * 8);
+                offsets.extend_from_slice(&0i64.to_ne_bytes());
+                (Some(offsets), Vec::new())
+            }
+        })
+        .collect()
+}
+
+impl Field {
+    fn append(self, record: &impl BinseqRecord, (offsets, data): &mut Buffers) -> PyResult<()> {
+        let bytes = match self {
+            Self::RecordId => &record.index().to_ne_bytes()[..],
+            Self::Length(i) => &(record.seg_len(i) as u32).to_ne_bytes(),
+            Self::Flag => &record
+                .flag()
+                .ok_or_else(|| PyValueError::new_err("Missing CBQ flag"))?
+                .to_ne_bytes(),
+            Self::Sequence(i) => record.seg_seq(i),
+            Self::Quality(i) => record.seg_qual(i),
+            Self::Header(i) => record.seg_header(i),
+            Self::Tags => record.tags().as_bytes(),
+        };
+        data.extend_from_slice(bytes);
+        if let Some(starts) = offsets {
+            starts.extend_from_slice(&(data.len() as i64).to_ne_bytes());
+        }
+        Ok(())
     }
 }
 
@@ -177,6 +191,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<features::OrderedScan>()?;
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
+    module.add_function(wrap_pyfunction!(fetch::fetch, module)?)?;
     module.add_class::<Scan>()
 }
 
