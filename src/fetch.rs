@@ -20,7 +20,7 @@ pub fn fetch(
     ids: Vec<u64>,
     names: Option<Vec<String>>,
 ) -> PyResult<Selection> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let mut reader = MmapReader::new(path).map_err(invalid)?;
         let schema = columns(&reader.header());
         let names = names.unwrap_or_else(|| schema.iter().map(|(name, _)| name.clone()).collect());
