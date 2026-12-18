@@ -1,11 +1,15 @@
-use aho_corasick::AhoCorasick;
+use super::{Field, columns, invalid, projection};
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use binseq::{BinseqRecord, cbq::MmapReader};
 use pyo3::types::PyBytes;
 use pyo3::{exceptions::PyValueError, prelude::*};
+use rayon::prelude::*;
 use regex::bytes::RegexSet;
 use sassy::{
     EncodedPatterns, Searcher,
     profiles::{Iupac, Profile},
 };
+use std::path::PathBuf;
 
 enum Engine {
     Fixed(AhoCorasick),
@@ -42,9 +46,24 @@ impl Matcher {
             ));
         }
         let engine = match mode {
-            "fixed" => Engine::Fixed(
-                AhoCorasick::new(patterns).map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ),
+            "fixed" | "count" => {
+                let mut builder = AhoCorasick::builder();
+                // Dense transitions speed up repeated scans. Limit their cost
+                // by bounding both the trie size and alphabet for cached matchers.
+                if mode == "count"
+                    && patterns.iter().map(String::len).sum::<usize>() <= 32_768
+                    && patterns
+                        .iter()
+                        .all(|p| p.bytes().all(|b| b"ACGT".contains(&b)))
+                {
+                    builder.kind(Some(AhoCorasickKind::DFA));
+                }
+                Engine::Fixed(
+                    builder
+                        .build(patterns)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?,
+                )
+            }
             "regex" => Engine::Regex(
                 RegexSet::new(patterns).map_err(|e| PyValueError::new_err(e.to_string()))?,
             ),
@@ -103,13 +122,7 @@ impl Matcher {
             .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
             .collect();
         py.detach(|| {
-            if columns.is_empty()
-                || columns
-                    .iter()
-                    .any(|(offsets, _)| offsets.len() / 8 != rows.saturating_add(1))
-            {
-                return Err(PyValueError::new_err("Invalid grep column length"));
-            }
+            validate_columns(&columns, rows)?;
             // Encoded patterns are shared. Each simultaneous batch owns its scratch space.
             let mut searcher = match self.engine {
                 Engine::Fuzzy { max_n_frac, .. } => {
@@ -129,12 +142,7 @@ impl Matcher {
                     remaining == 0
                 };
                 for &(offsets, values) in &columns {
-                    let offset = |i: usize| {
-                        u64::from_ne_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize
-                    };
-                    let seq = values
-                        .get(offset(row)..offset(row + 1))
-                        .ok_or_else(|| PyValueError::new_err("Invalid grep offsets"))?;
+                    let seq = sequence(offsets, values, row)?;
                     if seq.is_empty() {
                         continue;
                     }
@@ -166,4 +174,147 @@ impl Matcher {
             Ok(result)
         })
     }
+
+    fn count_records(
+        &self,
+        py: Python<'_>,
+        columns: Vec<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)>,
+        rows: usize,
+    ) -> PyResult<Vec<u64>> {
+        let Engine::Fixed(ac) = &self.engine else {
+            return Err(PyValueError::new_err("Counting requires fixed patterns"));
+        };
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
+            .collect();
+        validate_columns(&columns, rows)?;
+        py.detach(|| {
+            // Limit dense scratch arrays to one per worker. Amortize their
+            // initialization and reduction over sufficiently large partitions.
+            let workers = (rows / self.count.max(4096)).clamp(1, rayon::current_num_threads());
+            let size = rows.div_ceil(workers);
+            count_partitions(ac, workers, |part, counter| {
+                for row in part * size..rows.min((part + 1) * size) {
+                    for &(offsets, values) in &columns {
+                        counter.add(row as u64, sequence(offsets, values, row)?);
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn count_cbq(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        names: Vec<String>,
+    ) -> PyResult<Option<Vec<u64>>> {
+        let Engine::Fixed(ac) = &self.engine else {
+            return Err(PyValueError::new_err("Counting requires fixed patterns"));
+        };
+        py.detach(|| {
+            // Unindexed inputs can still use the sequential Polars reader.
+            let Ok(mut reader) = MmapReader::new(path) else {
+                return Ok(None);
+            };
+            let (fields, attrs) = projection(&columns(&reader.header()), &names)?;
+            let segments = fields
+                .into_iter()
+                .map(|field| match field {
+                    Field::Sequence(segment) => Ok(segment),
+                    _ => Err(PyValueError::new_err("Expected sequence column")),
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            reader.set_decode(attrs);
+            let blocks = reader.num_blocks();
+            let workers = blocks.clamp(1, rayon::current_num_threads());
+            let size = blocks.div_ceil(workers);
+            count_partitions(ac, workers, |part, counter| {
+                let mut local = reader.clone();
+                for i in part * size..blocks.min((part + 1) * size) {
+                    let block = local.read_block(i).map_err(invalid)?;
+                    for record in block.records() {
+                        for &segment in &segments {
+                            let seq = record.seg_seq(segment);
+                            if !seq.is_ascii() && std::str::from_utf8(seq).is_err() {
+                                return Err(PyValueError::new_err(format!(
+                                    "invalid UTF-8 in sequence_{} at record {}",
+                                    segment + 1,
+                                    record.index()
+                                )));
+                            }
+                            counter.add(record.index(), seq);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map(Some)
+        })
+    }
+}
+
+struct Counter<'a> {
+    ac: &'a AhoCorasick,
+    counts: Vec<u64>,
+    seen: Vec<u64>,
+}
+
+impl Counter<'_> {
+    fn add(&mut self, row: u64, seq: &[u8]) {
+        for m in self.ac.find_overlapping_iter(seq) {
+            let id = m.pattern().as_usize();
+            // Row stamps deduplicate across mates without clearing a bitmap per record.
+            if self.seen[id] != row {
+                self.seen[id] = row;
+                self.counts[id] += 1;
+            }
+        }
+    }
+}
+
+fn count_partitions(
+    ac: &AhoCorasick,
+    workers: usize,
+    scan: impl Fn(usize, &mut Counter<'_>) -> PyResult<()> + Sync,
+) -> PyResult<Vec<u64>> {
+    (0..workers)
+        .into_par_iter()
+        .map(|part| -> PyResult<_> {
+            let mut counter = Counter {
+                ac,
+                counts: vec![0; ac.patterns_len()],
+                seen: vec![u64::MAX; ac.patterns_len()],
+            };
+            scan(part, &mut counter)?;
+            Ok(counter.counts)
+        })
+        .try_reduce_with(|mut left, right| {
+            for (total, n) in left.iter_mut().zip(right) {
+                *total += n;
+            }
+            Ok(left)
+        })
+        .expect("at least one partition")
+}
+
+fn validate_columns(columns: &[(&[u8], &[u8])], rows: usize) -> PyResult<()> {
+    if columns.is_empty()
+        || columns
+            .iter()
+            .any(|(offsets, _)| offsets.len() / 8 != rows.saturating_add(1))
+    {
+        return Err(PyValueError::new_err("Invalid grep column length"));
+    }
+    Ok(())
+}
+
+fn sequence<'a>(offsets: &[u8], values: &'a [u8], row: usize) -> PyResult<&'a [u8]> {
+    let offset =
+        |i: usize| u64::from_ne_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+    values
+        .get(offset(row)..offset(row + 1))
+        .ok_or_else(|| PyValueError::new_err("Invalid grep offsets"))
 }

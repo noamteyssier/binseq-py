@@ -19,6 +19,7 @@ Sequence features:
   `Segment.contains` features combine with `expr` into a Struct expression.
 - `scan_features` computes window features during the CBQ scan.
 - `grep` matches literal, regex or fuzzy IUPAC patterns across segments.
+- `count_patterns` and `count_patterns_streaming` count records per literal.
 
 Writing:
 
@@ -289,7 +290,7 @@ from polars.io.plugins import register_io_source
 
 from ._expr import Feature, Segment, expr, gc_fraction, segment
 from ._features import scan_features
-from ._grep import _push_literals, grep
+from ._grep import _push_literals, count_patterns, count_patterns_streaming, grep
 from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
@@ -309,6 +310,8 @@ __all__ = [
     "expr",
     "gc_fraction",
     "grep",
+    "count_patterns",
+    "count_patterns_streaming",
     "Segment",
     "Feature",
 ]

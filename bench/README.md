@@ -144,3 +144,13 @@ records across 885 blocks, the middle cluster took 0.245 ms with fetch
 and 282.249 ms with scan. Evenly spaced IDs took 62.419 ms with fetch
 and 293.985 ms with scan. These measurements include Python conversion.
 The benefit depends on how many blocks the selection touches.
+
+## Exact pattern counts
+
+Run `python bench/patterns.py reads.cbq patterns.txt` with an indexed CBQ
+file and one unique literal per line. The benchmark compares direct CBQ
+counting, LazyFrame streaming and `bqtools grep -x -P` on R1. It checks
+every pattern and count, rotates execution order and reports medians over
+five fresh processes after one warmup. Wall time includes startup, reading
+patterns and writing TSV. Set `THREADS` (default 4) and `BQTOOLS` to override
+the thread count and executable. Requires GNU time.

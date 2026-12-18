@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from functools import lru_cache, partial
+from pathlib import Path
 from typing import Literal
 
 import polars as pl
@@ -20,7 +21,7 @@ def _contains(series):
         return column.str.contains(pattern, literal=True).fill_null(False)
     if column.dtype == pl.Binary:
         return column.bin.contains(pattern.encode()).fill_null(False)
-    raise TypeError("grep expects String or Binary columns")
+    raise TypeError("Matching expects String or Binary columns")
 
 
 def _literal(target, pattern):
@@ -85,18 +86,24 @@ def _push_literals(predicate):
     return patterns, residual
 
 
-def _evaluate(series, *, spec, match_any):
+def _buffers(series):
     columns = []
     rows = len(series[0])
     for column in series:
         if column.dtype not in (pl.String, pl.Binary):
-            raise TypeError("grep expects String or Binary columns")
+            raise TypeError("Matching expects String or Binary columns")
         array = column.fill_null("" if column.dtype == pl.String else b"").to_arrow()
         # Slices can refer to much larger parent buffers. Rebase their offsets.
         if array.offset or len(array.buffers()[1]) != (rows + 1) * 8:
             array = pa.concat_arrays([array])
         _, offsets, data = array.buffers()
         columns.append((bytes(offsets), bytes(data)))
+    return columns
+
+
+def _evaluate(series, *, spec, match_any):
+    rows = len(series[0])
+    columns = _buffers(series)
     bitmap = _compile(*spec).evaluate(columns, rows, match_any)
     return pl.Series(
         pa.Array.from_buffers(pa.bool_(), rows, [None, pa.py_buffer(bitmap)])
@@ -153,6 +160,8 @@ def grep(
         raise ValueError("Provide a target and set how to 'any' or 'all'")
     if not all(isinstance(p, str) for p in pats):
         raise TypeError("Patterns must be strings")
+    if mode not in ("auto", "fixed", "regex", "fuzzy"):
+        raise ValueError("Unknown grep mode")
     dna = all(set(p) <= set("ACGT") for p in pats)
     if mode == "auto":
         mode = "fuzzy" if max_edits is not None else "fixed" if dna else "regex"
@@ -177,3 +186,108 @@ def grep(
         return_dtype=pl.Boolean,
         is_elementwise=True,
     )
+
+
+_Targets = str | pl.Expr | Sequence[str | pl.Expr]
+_Strings = str | Sequence[str] | pl.Series
+
+
+def _library(sequence, patterns, names):
+    targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
+    if not targets:
+        raise ValueError("Provide at least one target")
+    pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)
+    if not all(isinstance(p, str) for p in pats):
+        raise TypeError("Patterns must be strings")
+    labels = {}
+    if names is not None:
+        ids = [names] if isinstance(names, str) else list(names)
+        if len(ids) != len(pats):
+            raise ValueError("Provide one name per pattern")
+        if not all(isinstance(n, str) for n in ids):
+            raise TypeError("Names must be strings")
+        labels["name"] = ids
+    spec = (pats, "count", 0, False, None)
+    _compile(*spec)
+    return targets, spec, pl.DataFrame({**labels, "pattern": pats})
+
+
+def _counts(series, *, spec):
+    values = _compile(*spec).count_records(_buffers(series), len(series[0]))
+    return pl.Series("count", values, dtype=pl.UInt64)
+
+
+def count_patterns(
+    sequence: _Targets, patterns: _Strings, *, names: _Strings | None = None
+) -> list[pl.Expr]:
+    """Build a Polars selection with one row per case-sensitive literal.
+
+    Pass the result directly to `select`. Each input row contributes at most
+    once per pattern across all targets. Matches can overlap but cannot span
+    columns. Null targets are skipped. Duplicate patterns and zero counts
+    are retained in input order.
+
+    Args:
+        sequence: One or more String or Binary columns or expressions.
+        patterns: Nonempty literal strings, including a Polars Series.
+        names: Optional string labels aligned with the patterns.
+
+    Returns:
+        Expressions for optional `name`, `pattern` and UInt64 `count`.
+        Polars may materialize the target columns for this aggregation.
+        Use `count_patterns_streaming` for large scans.
+
+    Example:
+        >>> df = pl.DataFrame({"seq": ["AAA", "AC"]})
+        >>> df.select(count_patterns("seq", ["AA", "A", "G"])).rows()
+        [('AA', 1), ('A', 2), ('G', 0)]
+    """
+    targets, spec, library = _library(sequence, patterns, names)
+    counts = pl.map_batches(
+        targets, partial(_counts, spec=spec), return_dtype=pl.UInt64
+    )
+    return [*(pl.lit(s) for s in library.get_columns()), counts.alias("count")]
+
+
+def count_patterns_streaming(
+    reads: pl.LazyFrame | str | Path,
+    sequence: _Targets,
+    patterns: _Strings,
+    *,
+    names: _Strings | None = None,
+    batch_size: int = 262144,
+) -> pl.DataFrame:
+    """Count records in a CBQ file or LazyFrame, returning a `count_patterns` table.
+
+    With a CBQ path and sequence column names, Rust counts directly from
+    memory-mapped blocks in parallel. Keep the file unchanged during the scan.
+    Expressions, other columns and LazyFrames use Polars batches. Each worker
+    keeps counters proportional to the library size. Upstream operations
+    such as sorting may require additional memory.
+
+    Args:
+        reads: Local CBQ path or LazyFrame to consume, such as a filtered `scan_cbq`.
+        sequence: One or more String or Binary columns or expressions.
+        patterns: Nonempty case-sensitive literal strings.
+        names: Optional string labels aligned with the patterns.
+        batch_size: Requested rows per Polars batch. Native scans use CBQ blocks.
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    targets, spec, library = _library(sequence, patterns, names)
+    if isinstance(reads, (str, Path)):
+        from . import scan_cbq
+
+        if all(isinstance(t, str) and t.startswith("sequence_") for t in targets):
+            values = _compile(*spec).count_cbq(reads, targets)
+            if values is not None:
+                return library.with_columns(pl.Series("count", values, dtype=pl.UInt64))
+        reads = scan_cbq(reads)
+    projected = reads.select(
+        (pl.col(t) if isinstance(t, str) else t).alias(str(i))
+        for i, t in enumerate(targets)
+    )
+    counts = pl.Series("count", [0] * library.height, dtype=pl.UInt64)
+    for batch in projected.collect_batches(chunk_size=batch_size, engine="streaming"):
+        counts = counts + _counts(batch.get_columns(), spec=spec)
+    return library.with_columns(counts)

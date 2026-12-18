@@ -3,7 +3,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from binseq import grep, scan_cbq
+from binseq import count_patterns, count_patterns_streaming, grep, scan_cbq
 
 
 def test_across_segments_and_overlaps():
@@ -205,3 +205,104 @@ def test_sequence_filter_without_index(tmp_path):
     path.write_bytes((Path(__file__).parent / "data/subset.cbq").read_bytes()[:-10])
     with pytest.raises(OSError, match="index"):
         scan_cbq(path).filter(grep("sequence_1", "CGG")).collect()
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_count_patterns_cbq(engine):
+    reads = scan_cbq("tests/data/subset.cbq")
+    targets = ["sequence_1", "sequence_2"]
+    patterns = ["CGGT", "ACGC", "CGGTATTG"]
+    # bqtools grep -x -P tests/data/subset.cbq CGGT ACGC CGGTATTG
+    expected = [("CGGT", 24395), ("ACGC", 24227), ("CGGTATTG", 16)]
+    query = reads.select(count_patterns(targets, patterns))
+    assert query.collect(engine=engine).rows() == expected
+    assert (
+        count_patterns_streaming(reads, targets, patterns, batch_size=5000).rows()
+        == expected
+    )
+
+
+def test_count_library():
+    df = pl.DataFrame(
+        {
+            "x": ["xAAAA", "xA", None, "xAA", "x.", "xAA"],
+            "y": [b"AA", b"A", b"AAA", None, b"", b"AA"],
+            "keep": [True, True, True, True, True, False],
+        }
+    )
+    reads = df.lazy().filter("keep")
+    targets = [pl.col("x").str.slice(1), "y"]
+    patterns = pl.Series(["AA", "AAA", "AA", ".", "a", "AAAAA"])
+    names = pl.Series(list("abcdef"))
+    selection = count_patterns(targets, patterns, names=names)
+    result = reads.select(selection).collect()
+    assert result.schema == {
+        "name": pl.String,
+        "pattern": pl.String,
+        "count": pl.UInt64,
+    }
+    assert result.rows() == list(zip(names, patterns, [3, 2, 3, 1, 0, 0]))
+    for size in (1, 2, 100):
+        assert count_patterns_streaming(
+            reads, targets, patterns, names=names, batch_size=size
+        ).equals(result)
+    empty = df.clear().select(selection)
+    assert empty["count"].to_list() == [0] * len(patterns)
+    assert count_patterns_streaming(
+        df.clear().lazy(), targets, patterns, names=names
+    ).equals(empty)
+
+
+@pytest.mark.parametrize(
+    "patterns,names,error",
+    [
+        ([], None, ValueError),
+        ([""], None, ValueError),
+        (["A", None], None, TypeError),
+        ("AA", [], ValueError),
+        ("AA", [None], TypeError),
+    ],
+)
+def test_invalid_library(patterns, names, error):
+    with pytest.raises(error):
+        count_patterns("x", patterns, names=names)
+
+
+def test_count_path_direct(monkeypatch):
+    import binseq
+
+    def unexpected_scan(*args):
+        pytest.fail("Expected native counting without a Polars scan")
+
+    monkeypatch.setattr(binseq, "scan_cbq", unexpected_scan)
+    path = Path("tests/data/subset.cbq")
+    result = count_patterns_streaming(
+        path,
+        ["sequence_1", "sequence_2"],
+        ["CGGT", "ACGC", "CGGT", "A" * 200],
+        names=["first", "second", "duplicate", "absent"],
+    )
+    assert result.rows() == [
+        ("first", "CGGT", 24395),
+        ("second", "ACGC", 24227),
+        ("duplicate", "CGGT", 24395),
+        ("absent", "A" * 200, 0),
+    ]
+
+
+def test_count_path_fallback():
+    path = "tests/data/subset.cbq"
+    for target in [pl.col("sequence_1").str.slice(0, 5), "header_1"]:
+        expected = (
+            scan_cbq(path).select(count_patterns(target, ["CGG", "LH"])).collect()
+        )
+        assert count_patterns_streaming(path, target, ["CGG", "LH"]).equals(expected)
+
+
+def test_count_path_errors(tmp_path):
+    with pytest.raises(ValueError, match="invalid UTF-8 in sequence_1 at record 1"):
+        count_patterns_streaming("tests/data/invalid-utf8.cbq", "sequence_1", "AA")
+    with pytest.raises(ValueError, match="Unknown CBQ column"):
+        count_patterns_streaming("tests/data/subset.cbq", "sequence_3", "AA")
+    with pytest.raises(FileNotFoundError):
+        count_patterns_streaming(tmp_path / "missing.cbq", "sequence_1", "AA")
