@@ -25,7 +25,9 @@ def test_paired_fastq_roundtrip():
         assert frame[f"sequence_{mate}"].str.len_bytes().equals(frame[f"length_{mate}"])
     # The two fixtures differ in block order. Preserve multiplicity and pairing.
     expected = Counter(a + b for a, b in zip(fastq(1), fastq(2), strict=True))
-    columns = [f"{field}_{i}" for i in (1, 2) for field in ("header", "sequence", "quality")]
+    columns = [
+        f"{field}_{i}" for i in (1, 2) for field in ("header", "sequence", "quality")
+    ]
     assert Counter(frame.select(columns).iter_rows()) == expected
 
 
@@ -64,7 +66,11 @@ def test_filters_and_limits(engine):
     assert q.head(0).collect(engine=engine).schema == q.collect_schema()
     assert q.select(pl.len()).collect(engine=engine).item() == 24893
     filtered = q.filter(pl.col("sequence_1").str.starts_with("CG")).select("header_2")
-    expected = q.collect().filter(pl.col("sequence_1").str.starts_with("CG")).select("header_2")
+    expected = (
+        q.collect()
+        .filter(pl.col("sequence_1").str.starts_with("CG"))
+        .select("header_2")
+    )
     assert_frame_equal(filtered.collect(engine=engine), expected)
 
 
@@ -78,7 +84,10 @@ def test_invalid_file(tmp_path):
 def test_gc_fraction():
     reads = pl.DataFrame({"seq": ["GCAN", "gc", "", None]})
     assert reads.select(binseq.gc_fraction("seq")).to_series().to_list() == [
-        0.5, 1.0, None, None
+        0.5,
+        1.0,
+        None,
+        None,
     ]
     q = binseq.scan_cbq(CBQ).select(binseq.gc_fraction(pl.col("sequence_1")))
     assert q.head(1).collect().item() == pytest.approx(13 / 28)
@@ -87,6 +96,6 @@ def test_gc_fraction():
 def test_v2_tags_and_absent_quality():
     reads = binseq.scan_cbq(DATA / "launch-v2.cbq")
     assert "quality_1" not in reads.collect_schema()
-    assert reads.select("record_id", "sequence_1", "header_1", "tags").collect().rows() == [
-        (i, "ACTNG!", b"read", b"CBZACGT\x00") for i in range(6)
-    ]
+    assert reads.select(
+        "record_id", "sequence_1", "header_1", "tags"
+    ).collect().rows() == [(i, "ACTNG!", b"read", b"CBZACGT\x00") for i in range(6)]

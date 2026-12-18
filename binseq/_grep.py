@@ -26,7 +26,9 @@ def _evaluate(series, *, spec, match_any):
         _, offsets, data = array.buffers()
         columns.append((bytes(offsets), bytes(data)))
     bitmap = _compile(*spec).evaluate(columns, rows, match_any)
-    return pl.Series(pa.Array.from_buffers(pa.bool_(), rows, [None, pa.py_buffer(bitmap)]))
+    return pl.Series(
+        pa.Array.from_buffers(pa.bool_(), rows, [None, pa.py_buffer(bitmap)])
+    )
 
 
 def grep(
