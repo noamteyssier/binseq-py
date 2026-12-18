@@ -7,6 +7,7 @@ import polars as pl
 import pyarrow as pa
 from polars.io.plugins import register_io_source
 
+from ._expr import expr, gc_fraction, segment
 from ._grep import grep
 from ._native import Scan as _Scan
 from ._native import inspect as _inspect
@@ -19,6 +20,8 @@ __all__ = [
     "inspect_cbq",
     "scan_cbq",
     "read_cbq",
+    "segment",
+    "expr",
     "gc_fraction",
     "grep",
 ]
@@ -70,13 +73,6 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
 def read_cbq(path: str | Path) -> pl.DataFrame:
     """Load all records and attributes of a local CBQ file."""
     return scan_cbq(path).collect()
-
-
-def gc_fraction(sequence: str | pl.Expr) -> pl.Expr:
-    """Fraction of all bases that are G or C, ignoring case. Empty reads yield null."""
-    seq = pl.col(sequence) if isinstance(sequence, str) else sequence
-    length = seq.str.len_bytes()
-    return seq.str.count_matches("[GCgc]") / pl.when(length > 0).then(length)
 
 
 @dataclass(frozen=True)

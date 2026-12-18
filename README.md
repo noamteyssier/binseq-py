@@ -76,6 +76,32 @@ This prototype has no block pruning by predicate, parallel decoder, or zero-copy
 handoff from CBQ. The Polars I/O plugin interface is unstable, so the dependency
 range targets the tested 2.2 series.
 
+## Compute features on a sequence window
+
+```python
+window = binseq.segment(1).slice(8, 32)
+features = binseq.expr(gc=window.gc_fraction(), hit=window.contains("ACGT"))
+hits = (
+    reads.select("record_id", features.alias("features"))
+    .unnest("features")
+    .filter(pl.col("hit"))
+    .select("record_id", "gc")
+)
+assert hits.collect(engine="streaming").height == 1594
+```
+
+`segment(1)` refers to the String column `sequence_1`. Slices take a
+nonnegative character offset and an optional length, relative to the
+current view. A short read gives a shorter window. The literal search is
+case-sensitive. Empty windows give false and null GC. Null inputs give a
+Struct with two null fields. GC uses the same byte denominator as
+`gc_fraction`, which counts bases for ASCII sequences.
+
+`expr` produces a standard Polars Struct expression with fields in keyword
+order. Use `window.contains("ACGT").to_polars()` for a single predicate.
+These expressions also work on DataFrames and Parquet scans. Polars
+decides how to evaluate them after reading the input columns.
+
 ## Compose grep expressions
 
 `grep` returns a Polars Boolean expression. Each call compiles a set of
