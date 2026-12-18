@@ -1,6 +1,6 @@
 # BINSEQ for Polars
 
-Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (this branch needs `feat/cbq-indexed-reads`) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
+Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API (`dev-0.12.0` at `a688d97` or later) and Rust 1.98+. The Python distribution and import name `binseq` are provisional.
 
 These experimental Python bindings read and write local CBQ files. Build from the repository
 checkout with Rust and Python 3.11+ installed.

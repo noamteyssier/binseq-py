@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: noamteyssier/binseq
-          ref: 17d8be7b9526c27c4ccb419d22243e8cb6a9fc9c
+          ref: a688d9795a2dbe868b43ed0116eb8714510d2d57
           path: binseq
       - uses: actions/setup-python@v6
         with:
