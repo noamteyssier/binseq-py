@@ -19,8 +19,10 @@ def reference(path, features, where):
 
 
 @pytest.mark.parametrize("engine", ["auto", "streaming"])
-@pytest.mark.parametrize("blocks", [1, 3, 8, 100])
-def test_features(engine, blocks):
+@pytest.mark.parametrize(
+    "blocks,threads", [(1, 1), (3, 1), (8, 1), (3, 2), (8, 4), (100, 4)]
+)
+def test_features(engine, blocks, threads):
     w = bq.segment(1).slice(8, 32)
     mate = bq.segment(2)
     fields = {
@@ -39,7 +41,9 @@ def test_features(engine, blocks):
         mate.contains("A"),
         mate.contains("!"),
     ):
-        q = bq.scan_features(PAIRED, fields, where=where, batch_blocks=blocks)
+        q = bq.scan_features(
+            PAIRED, fields, where=where, batch_blocks=blocks, threads=threads
+        )
         expected = reference(PAIRED, fields, where).collect(engine=engine)
         assert q.collect_schema() == expected.schema
         assert_frame_equal(q.collect(engine=engine), expected, check_exact=True)
@@ -127,7 +131,7 @@ def test_plan_projection_and_limit(monkeypatch):
         "gc": w.gc_fraction(),
         "again": w.gc_fraction(),
     }
-    q = bq.scan_features(PAIRED, fields, where=w.contains("ACGT"))
+    q = bq.scan_features(PAIRED, fields, where=w.contains("ACGT"), threads=4)
     fields.clear()
     assert not calls
     out = q.select("gc", "again").head(1).collect()
@@ -161,3 +165,74 @@ def test_invalid_features():
         bq.scan_features(SHORT, {}, batch_blocks=0)
     with pytest.raises(TypeError, match="batch_blocks"):
         bq.scan_features(SHORT, {}, batch_blocks=True)
+
+
+def test_parallel_bounds(monkeypatch):
+    import binseq._features as features
+
+    native = features.OrderedScan
+    sizes = []
+
+    class Trace:
+        def __init__(self, *args):
+            self.reader = native(*args)
+
+        def next_batches(self, blocks):
+            batch = self.reader.next_batches(blocks)
+            if batch is not None:
+                sizes.append(len(batch))
+            return batch
+
+    monkeypatch.setattr(features, "OrderedScan", Trace)
+    w = bq.segment(1).slice(8, 32)
+    q = bq.scan_features(PAIRED, {}, where=w.contains("!"), batch_blocks=4, threads=2)
+    assert q.collect().height == 0
+    assert sizes == [4] * 13 + [3]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_damaged_data_projection(tmp_path, threads):
+    data = bytearray(SHORT.read_bytes())
+    # Damage the second block's sequence payload. The first column is SeqLen.
+    second = data.index(b"BLK\x02", data.index(b"BLK\x02") + 1)
+    directory_end = second + 40 + data[second + 4] * 32
+    lengths = int.from_bytes(data[second + 48 : second + 56], "little")
+    data[directory_end + lengths] ^= 1
+    path = tmp_path / "bad.cbq"
+    path.write_bytes(data)
+    q = bq.scan_features(path, {"gc": bq.segment(1).gc_fraction()}, threads=threads)
+    assert q.select("record_id").collect().height == 6
+    assert q.head(1).collect().height == 1
+    with pytest.raises(OSError, match="checksum"):
+        q.collect()
+
+
+def test_bad_cumulative_count(tmp_path):
+    data = bytearray(PAIRED.read_bytes())
+    # V1 has a fixed-size header with no block checksum.
+    data[64 + 80] ^= 1
+    path = tmp_path / "bad.cbq"
+    path.write_bytes(data)
+    with pytest.raises(OSError, match="record counts differ"):
+        bq.scan_features(path, {}, threads=2).collect()
+
+
+def test_parallel_input_empty_and_clustered(tmp_path):
+    w = bq.segment(1)
+    fields = {"gc": w.gc_fraction(), "hit": w.contains("T")}
+    path = tmp_path / "clusters.cbq"
+    for seqs in [[], ["A" * 100] * 60000 + ["ACGT" * 25] * 60000 + ["C" * 100] * 60000]:
+        frame = pl.DataFrame({"sequence_1": seqs}, schema={"sequence_1": pl.String})
+        bq.write_cbq(frame, path, overwrite=True)
+        where = w.contains("CG")
+        q = bq.scan_features(path, fields, where=where, threads=3, batch_blocks=2)
+        expected = reference(path, fields, where).collect()
+        for _ in range(2):
+            assert_frame_equal(
+                q.collect(engine="streaming"), expected, check_exact=True
+            )
+
+
+def test_invalid_thread_count():
+    with pytest.raises(ValueError, match="threads"):
+        bq.scan_features(PAIRED, {}, threads=0)

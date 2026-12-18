@@ -72,8 +72,8 @@ into Python bytes and passed through PyArrow, avoiding Python objects per read.
 Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
 the scan early, which also skips validation of the remaining blocks and trailer.
 
-This prototype has no block pruning by predicate, parallel decoder, or zero-copy
-handoff from CBQ. The Polars I/O plugin interface is unstable, so the dependency
+The ordinary scan is sequential and copies projected values. It cannot skip
+blocks by predicate. The Polars I/O plugin interface is unstable, so the dependency
 range targets the tested 2.2 series.
 
 ## Compute features on a sequence window
@@ -123,9 +123,22 @@ original sequence, quality or other record columns.
 The reader visits each record once and shares windows between requested
 features. It validates requested strings before discarding a row and
 computes GC only on retained rows. Duplicate features share output
-buffers. One batch covers at most `batch_blocks` blocks (default 8) and
-stops at the next block boundary after 8,192 output rows. Empty windows
-produce null GC and false hits. A pushed limit can end the scan early.
+buffers. Empty windows produce null GC and false hits.
+
+`scan_features` defaults to sequential decoding. It returns a batch after
+`batch_blocks` blocks (default 8) or at the first block boundary after 8,192
+output rows, whichever comes first. Pass `threads=4` to try parallel
+decoding for larger files. It memory-maps a stable local file, checks
+block counts against the index and processes up to `batch_blocks` blocks
+in parallel, restoring input order before delivering the results. Workers
+finish each group before Python receives it. The index stays in memory
+and the current Rust range API walks it for each group. Many small blocks
+can make that expensive. Each active worker needs its own decode buffers.
+Use one thread when running many scans concurrently.
+
+Pushed row limits and one-block batches use the sequential path, so a
+short preview can stop without checking the rest of the file. A global
+sort or full collect can still retain all output rows in Polars.
 
 ## Compose grep expressions
 

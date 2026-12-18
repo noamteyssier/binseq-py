@@ -1,5 +1,8 @@
 //! Evaluate projected features while a CBQ block is borrowed. Only the output
 //! buffers outlive the block, so the reader can immediately reuse its storage.
+mod ordered;
+pub use ordered::OrderedScan;
+
 use std::{fs::File, path::PathBuf};
 
 use binseq::{
@@ -121,17 +124,35 @@ impl Plan {
         Ok(&mut views[i])
     }
 
-    fn evaluate(&self, record: impl BinseqRecord, batch: &mut Batch) -> PyResult<()> {
+    fn attributes(&self) -> AttributeSet {
+        AttributeSet::new(if self.segments.is_empty() {
+            &[Attribute::SeqLen]
+        } else {
+            &[Attribute::Seq]
+        })
+    }
+
+    fn batch(&self) -> Batch {
+        Batch {
+            columns: vec![Buffers::default(); self.columns],
+            ..Default::default()
+        }
+    }
+
+    fn evaluate(&self, record: impl BinseqRecord, batch: &mut Batch) -> std::io::Result<()> {
         let mut keep = true;
         let mut predicate = self.predicate.as_deref();
         for segment in &self.segments {
             // A rejected row must still report invalid strings in requested columns.
             let sequence = std::str::from_utf8(record.seg_seq(segment.index)).map_err(|_| {
-                PyValueError::new_err(format!(
-                    "invalid UTF-8 in sequence_{} at record {}",
-                    segment.index + 1,
-                    record.index()
-                ))
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid UTF-8 in sequence_{} at record {}",
+                        segment.index + 1,
+                        record.index()
+                    ),
+                )
             })?;
             if !keep {
                 continue;
@@ -197,6 +218,12 @@ struct Batch {
     columns: Vec<Buffers>,
 }
 
+impl Batch {
+    fn output(self) -> Output {
+        (self.rows, self.ids, self.columns)
+    }
+}
+
 type Output = (usize, Vec<u8>, Vec<Buffers>);
 
 #[pyclass]
@@ -212,12 +239,7 @@ impl FeatureScan {
     fn new(path: PathBuf, specs: Vec<Spec>, predicate: Option<Spec>, ids: bool) -> PyResult<Self> {
         let mut reader = Reader::new(File::open(path)?).map_err(invalid)?;
         let plan = Plan::new(reader.header().num_segments(), specs, predicate, ids)?;
-        let attrs = if plan.segments.is_empty() {
-            Attribute::SeqLen
-        } else {
-            Attribute::Seq
-        };
-        reader.set_decode(AttributeSet::new(&[attrs]));
+        reader.set_decode(plan.attributes());
         Ok(Self { reader, plan })
     }
 
@@ -229,10 +251,7 @@ impl FeatureScan {
         limit: Option<usize>,
     ) -> PyResult<Option<Output>> {
         py.detach(|| {
-            let mut batch = Batch {
-                columns: vec![Buffers::default(); self.plan.columns],
-                ..Default::default()
-            };
+            let mut batch = self.plan.batch();
             let limit = limit.unwrap_or(usize::MAX);
             // Only a terminal limit may stop midway through a borrowed block.
             'blocks: for i in 0..blocks {
@@ -252,7 +271,7 @@ impl FeatureScan {
                     break;
                 }
             }
-            Ok(Some((batch.rows, batch.ids, batch.columns)))
+            Ok(Some(batch.output()))
         })
     }
 }
