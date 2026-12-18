@@ -1,6 +1,7 @@
 """Explicit feature projection at a CBQ source."""
 
 from collections.abc import Mapping
+import logging
 from pathlib import Path
 
 import polars as pl
@@ -9,6 +10,9 @@ from polars.io.plugins import register_io_source
 
 from ._expr import Feature, _integer
 from ._native import FeatureScan, OrderedScan, Scan
+
+
+_log = logging.getLogger("binseq.features")
 
 
 def _spec(feature: Feature):
@@ -88,6 +92,18 @@ def scan_features(
         outputs = list(
             dict.fromkeys(features[name] for name in names if name != "record_id")
         )
+        if _log.isEnabledFor(logging.DEBUG):
+            views = {f.view for f in outputs}
+            if where is not None:
+                views.add(where.view)
+            _log.debug(
+                "CBQ projection columns=%s views=%d decode=%s where=%s limit=%s",
+                names,
+                len(views),
+                "Seq" if views else "SeqLen",
+                where is not None,
+                n_rows,
+            )
         args = (
             path,
             [_spec(f) for f in outputs],
@@ -95,6 +111,11 @@ def scan_features(
             ids,
         )
         for size, indices, columns in _batches(args, batch_blocks, threads, n_rows):
+            if _log.isEnabledFor(logging.DEBUG):
+                exported = len(indices) + sum(
+                    len(mask or b"") + len(data) for mask, data in columns
+                )
+                _log.debug("CBQ output rows=%d buffer_bytes=%d", size, exported)
             if not size:
                 continue
             arrays = {}
@@ -111,5 +132,9 @@ def scan_features(
             yield frame if predicate is None else frame.filter(predicate)
 
     return register_io_source(
-        source, schema=schema, validate_schema=True, explain_name="CBQ features"
+        source,
+        schema=schema,
+        validate_schema=True,
+        explain_name="CBQ features",
+        explain_detail=f"where={where is not None}, threads={threads}, batch_blocks={batch_blocks}",
     )

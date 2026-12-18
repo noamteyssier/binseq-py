@@ -38,8 +38,11 @@ with four Polars and Rayon threads by default. Cold wall time includes
 startup through first streaming collect. Warm time is the median of five
 subsequent collects of the same plan. This does not evict filesystem caches.
 Peak RSS covers the process including validation. Each collect materializes
-the hits. The driver checks SHA-256 over ordered UInt64 IDs then Float64 GC
-values in native byte order outside the timed region.
+the hits and hashes the ordered UInt64 IDs and Float64 GC values outside
+the timed region. With `--stream`, consume ordered batches of 8,192 rows
+and include hashing in the time. The digest is SHA-256 of the concatenated
+SHA-256 digests of the two columns in native byte order, independent of
+batch boundaries. A mismatch stops the benchmark.
 
 The input is one String column, `sequence_1` by default. Take up to 32
 characters from zero-based offset 8. GC counts G, C, g and c divided by
@@ -52,3 +55,78 @@ no state between rows. Filter on hit, keeping original `record_id: UInt64`
 and GC in input order. The paired sample gives 1,594 hits on segment 1
 and 24,172 on segment 2. The short v2 sample gives an empty typed table.
 See `tests/test_window.py` for the independent row oracle and fixture hashes.
+
+### Comparing window execution paths
+
+[Measurements](window-results.csv) use the Linux hardware and versions
+above, binseq-py 24d9283 built from the source distribution with BINSEQ
+17d8be7. The CSV records the configured thread budget, with one CBQ reader
+thread except for `parallel`. Use `--repeat 7` to match these runs.
+Recreate the scaled inputs from the project root in an empty output directory
+or choose fresh filenames.
+
+```python
+import binseq as bq
+import polars as pl
+
+frame = bq.read_cbq("tests/data/subset.cbq")
+for copies in (1, 8, 32, 128):
+    bq.sink_cbq(pl.concat([frame.lazy()] * copies), f"in{copies}.cbq")
+```
+
+```sh
+python bench/window.py in32.cbq --repeat 7
+python bench/window.py in32.cbq --repeat 7 --batch-blocks 16 --methods reader parallel
+python bench/window.py in128.cbq --repeat 7 --stream --segment 2 --methods reader parallel
+```
+
+The 32-copy input has 796,576 records, 222 blocks and 51,008 hits on the
+first segment. All paths produced identical rows. The reader-all plan
+exports both feature columns for all rows and filters them in Polars.
+The other two native plans use the same reader predicate and only export
+the IDs and GC values of hits.
+
+| Method | Cold ms | Warm ms | Input M records/s warm | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| polars | 181.5 | 66.6 | 11.96 | 171 |
+| filter-first | 218.8 | 99.1 | 8.04 | 165 |
+| reader-all | 192.9 | 73.0 | 10.92 | 152 |
+| reader | 171.6 | 54.9 | 14.51 | 140 |
+| parallel | 146.3 | 26.9 | 29.62 | 190 |
+
+On the original 24,893-record sample, sequential reader time was 2.06 ms
+warm versus 3.28 ms with four threads. With one block per batch both use
+the sequential path. Parallelism trades extra reader buffers and index
+access for throughput. Hit density matters too. For the second segment,
+773,504 of 796,576 rows matched and warm collect took 72.3 ms in Polars,
+71.4 ms in the sequential reader and 32.0 ms in parallel.
+
+Dense streaming output with a fixed eight-block group gave the following
+process peaks. The larger parallel RSS includes file-backed pages of the
+memory map. The index scales with the number of blocks. Only the active
+group of decoded results is bounded by the batch setting. Polars can
+buffer additional batches downstream.
+
+| Input rows | Hits | Sequential MiB | Parallel MiB | Sequential ms | Parallel ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 24,893 | 24,172 | 174 | 188 | 2.6 | 1.8 |
+| 199,144 | 193,376 | 172 | 199 | 17.8 | 9.7 |
+| 796,576 | 773,504 | 178 | 215 | 72.6 | 39.1 |
+| 3,186,304 | 3,094,016 | 179 | 270 | 292.0 | 145.8 |
+
+### Accounting for bytes
+
+Run `cargo run --release --locked --example window_io -- in32.cbq` to
+inspect the directory and count bytes returned by file reads during a
+separate sequential sequence scan. The format's raw sizes describe codec
+inputs. Sequences are still packed at that stage. A v1 header column has
+no recorded raw length. Read counts include buffering and the index and
+exclude the separate memory-mapped inspection. Filesystem caching affects
+physical disk traffic.
+
+For in32.cbq, sequence lengths, packed bases and non-ACGT positions occupied
+14,659,077 stored bytes and 36,256,513 raw bytes. The reader read
+18,043,801 bytes and expanded both mates to 93,995,968 sequence bytes.
+Exporting IDs and the first mate requires 35,051,120 bytes, including
+large-binary offsets. Projecting only the 51,008 hits exports 816,128
+bytes. Both still decode the shared sequence attribute.

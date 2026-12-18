@@ -140,6 +140,13 @@ Pushed row limits and one-block batches use the sequential path, so a
 short preview can stop without checking the rest of the file. A global
 sort or full collect can still retain all output rows in Polars.
 
+Use `projected.explain()` for the requested scan options. Set the Python
+logger `binseq.features` to DEBUG to see the actual projection, unique
+views, requested CBQ attribute, pushed limit and buffer bytes sent to
+Python per output batch. Byte counts exclude Python object overhead
+and subsequent Polars allocations. See the [window benchmarks](bench/README.md#window-query)
+for timings, memory measurements and a per-attribute I/O example.
+
 ## Compose grep expressions
 
 `grep` returns a Polars Boolean expression. Each call compiles a set of
