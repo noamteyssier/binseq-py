@@ -6,6 +6,8 @@ use sassy::{
     EncodedPatterns, Searcher,
     profiles::{Iupac, Profile},
 };
+use seqhash::{SeqHash, SeqHashBuilder};
+use std::collections::HashMap;
 
 enum Engine {
     Fixed(AhoCorasick),
@@ -15,6 +17,12 @@ enum Engine {
         edits: usize,
         inexact: bool,
         max_n_frac: f32,
+    },
+    // seqhash rejects duplicate parents, so `ids` maps each unique parent
+    // back to every library position that holds it.
+    Mismatch {
+        index: Box<SeqHash>,
+        ids: Vec<Vec<u32>>,
     },
 }
 
@@ -99,6 +107,43 @@ impl Matcher {
                     max_n_frac,
                 }
             }
+            "mismatch" => {
+                if let Some(p) = patterns
+                    .iter()
+                    .find(|p| !p.bytes().all(|b| b"ACGTN".contains(&b)))
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "max_mismatches=1 requires uppercase ACGTN patterns, got {p:?}"
+                    )));
+                }
+                let mut unique: HashMap<&str, usize> = HashMap::new();
+                let mut parents = Vec::new();
+                let mut ids: Vec<Vec<u32>> = Vec::new();
+                for (id, p) in patterns.iter().enumerate() {
+                    let slot = *unique.entry(p).or_insert_with(|| {
+                        parents.push(p.as_bytes());
+                        ids.push(Vec::new());
+                        parents.len() - 1
+                    });
+                    ids[slot].push(id as u32);
+                }
+                // keep_case: reads are matched case-sensitively, as with
+                // Aho-Corasick, so lowercase patterns are rejected, not
+                // silently uppercased.
+                let index = SeqHashBuilder::default()
+                    .keep_case()
+                    .threads(0)
+                    .build(&parents)
+                    .map_err(|e| {
+                        PyValueError::new_err(format!(
+                            "max_mismatches=1 requires equal-length patterns: {e}"
+                        ))
+                    })?;
+                Engine::Mismatch {
+                    index: Box::new(index),
+                    ids,
+                }
+            }
             _ => return Err(PyValueError::new_err("Unknown grep mode")),
         };
         Ok(Self { engine, count })
@@ -160,6 +205,11 @@ impl Matcher {
                             .search_encoded_patterns(encoded, seq, *edits)
                             .iter()
                             .any(|m| (!inexact || m.cost != 0) && hit(m.pattern_idx)),
+                        Engine::Mismatch { .. } => {
+                            return Err(PyValueError::new_err(
+                                "grep does not support mismatch matching",
+                            ));
+                        }
                     };
                     if matched {
                         result[row / 8] |= 1 << (row % 8);
@@ -178,11 +228,11 @@ impl Matcher {
         columns: Vec<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)>,
         rows: usize,
     ) -> PyResult<(Vec<u8>, Vec<u8>)> {
-        let Engine::Fixed(ac) = &self.engine else {
+        if matches!(self.engine, Engine::Regex(_) | Engine::Fuzzy { .. }) {
             return Err(PyValueError::new_err(
-                "Matching IDs requires fixed patterns",
+                "Matching IDs requires fixed or mismatch patterns",
             ));
-        };
+        }
         let columns: Vec<_> = columns
             .iter()
             .map(|(a, b)| (a.as_bytes(), b.as_bytes()))
@@ -196,13 +246,25 @@ impl Matcher {
             offsets.extend_from_slice(&0i64.to_ne_bytes());
             for row in 0..rows {
                 ids.clear();
+                let mut push = |id: u32| {
+                    if seen[id as usize] != row {
+                        seen[id as usize] = row;
+                        ids.push(id);
+                    }
+                };
                 for &(starts, data) in &columns {
-                    for m in ac.find_overlapping_iter(sequence(starts, data, row)?) {
-                        let id = m.pattern();
-                        if seen[id.as_usize()] != row {
-                            seen[id.as_usize()] = row;
-                            ids.push(id.as_u32());
+                    let seq = sequence(starts, data, row)?;
+                    match &self.engine {
+                        Engine::Fixed(ac) => ac
+                            .find_overlapping_iter(seq)
+                            .for_each(|m| push(m.pattern().as_u32())),
+                        // Every window is queried; ambiguous windows are dropped.
+                        Engine::Mismatch { index, ids: lib } => {
+                            index.query_sliding_iter(seq).for_each(|(m, _)| {
+                                lib[m.parent_idx()].iter().copied().for_each(&mut push)
+                            })
                         }
+                        _ => unreachable!(),
                     }
                 }
                 ids.sort_unstable();
