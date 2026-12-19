@@ -227,7 +227,7 @@ fn validate_columns(columns: &[(&[u8], &[u8])], rows: usize) -> PyResult<()> {
     Ok(())
 }
 
-fn sequence<'a>(offsets: &[u8], values: &'a [u8], row: usize) -> PyResult<&'a [u8]> {
+pub(crate) fn sequence<'a>(offsets: &[u8], values: &'a [u8], row: usize) -> PyResult<&'a [u8]> {
     let offset =
         |i: usize| u64::from_ne_bytes(offsets[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
     values

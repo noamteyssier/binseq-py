@@ -265,3 +265,49 @@ def test_scan_diagnostics(caplog):
     with caplog.at_level("DEBUG", logger="binseq.features"):
         bq.scan_features(SHORT, {"gc": w.gc_fraction()}).select("record_id").collect()
     assert "views=0 decode=SeqLen" in caplog.text
+
+
+def test_revcomp():
+    df = pl.DataFrame({"s": ["ACGTN", "acgR", None, "", "GGA"]})
+    assert df.select(bq.revcomp("s"))["s"].to_list() == [
+        "NACGT",
+        "Ycgt",
+        None,
+        "",
+        "TCC",
+    ]
+    # Sliced inputs, composition with other expressions, and a full round trip.
+    sliced = df.slice(1, 3).select(bq.revcomp(pl.col("s").str.slice(1)))
+    assert sliced["s"].to_list() == ["Ycg", None, ""]
+    assert df.select(bq.revcomp(bq.revcomp("s"))).equals(df)
+    with pytest.raises(ValueError, match="ASCII"):
+        pl.DataFrame({"s": ["Aé"]}).select(bq.revcomp("s"))
+
+
+def test_revcomp_scan():
+    table = str.maketrans("ACGTN", "TGCAN")
+    rows = (
+        bq.scan_cbq(PAIRED)
+        .select("sequence_2", rc=bq.revcomp("sequence_2"))
+        .collect(engine="streaming")
+    )
+    assert all(seq.translate(table)[::-1] == rc for seq, rc in rows.iter_rows())
+
+
+def test_base_composition():
+    reads = bq.scan_cbq(PAIRED)
+    seqs = reads.select("sequence_2").collect()["sequence_2"].to_list()
+    expected = [[0] * 5 for _ in range(max(map(len, seqs)))]
+    for seq in seqs:
+        for pos, base in enumerate(seq.upper()):
+            expected[pos]["ACGT".find(base) if base in "ACGT" else 4] += 1
+    comp = reads.pipe(bq.base_composition, "sequence_2")
+    assert comp.drop("position").rows() == [tuple(row) for row in expected]
+    assert comp["position"].to_list() == list(range(len(expected)))
+
+    # Filters and windows apply before counting; empty input gives no rows.
+    window = pl.col("sequence_1").str.slice(0, 8)
+    hits = reads.filter(bq.grep("sequence_1", "^CGG"))
+    assert hits.pipe(bq.base_composition, window).height == 8
+    empty = pl.LazyFrame({"s": []}, schema={"s": pl.String})
+    assert empty.pipe(bq.base_composition, "s").is_empty()

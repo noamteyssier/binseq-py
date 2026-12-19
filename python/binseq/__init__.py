@@ -15,12 +15,14 @@ Reading:
 Sequence features:
 
 - `gc_fraction` computes per-read GC content as a Polars expression.
+- `revcomp` reverse complements sequences as a Polars expression.
 - `segment` selects a sequence window. Its `Segment.gc_fraction` and
   `Segment.contains` features combine with `expr` into a Struct expression.
 - `scan_features` computes window features during the CBQ scan.
 - `grep` matches literal, regex or fuzzy IUPAC patterns across segments.
 - `match_patterns` returns the matching pattern IDs for each record.
 - `count_patterns` returns a lazy table of per-pattern record counts.
+- `base_composition` counts bases at each position of a sequence column.
 
 Writing:
 
@@ -291,10 +293,11 @@ import polars as pl
 import pyarrow as pa
 from polars.io.plugins import register_io_source
 
-from ._expr import Feature, Segment, expr, gc_fraction, segment
+from ._expr import Feature, Segment, expr, gc_fraction, revcomp, segment
 from ._features import scan_features
 from ._grep import (
     _push_literals,
+    base_composition,
     count_patterns,
     grep,
     match_patterns,
@@ -317,9 +320,11 @@ __all__ = [
     "segment",
     "expr",
     "gc_fraction",
+    "revcomp",
     "grep",
     "match_patterns",
     "count_patterns",
+    "base_composition",
     "Segment",
     "Feature",
 ]

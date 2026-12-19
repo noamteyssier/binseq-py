@@ -5,6 +5,7 @@ from typing import Literal
 import polars as pl
 import pyarrow as pa
 
+from ._native import BaseComposition as _BaseComposition
 from ._native import Matcher
 
 
@@ -304,3 +305,36 @@ def count_patterns(
     return library.join(
         counts, on="pattern_id", how="left", maintain_order="left"
     ).select(*labels, "pattern", pl.col("count").fill_null(0))
+
+
+def base_composition(
+    reads: pl.LazyFrame, sequence: str | pl.Expr = "sequence_1"
+) -> pl.DataFrame:
+    """Count A, C, G, T and N at each sequence position.
+
+    Use directly or with `LazyFrame.pipe`. The query is streamed in batches,
+    so filters, slices and `head` apply before counting. Bases are
+    case-insensitive. Ambiguity codes and other characters count as N.
+    Positions extend to the longest sequence. Null sequences are skipped.
+
+    Args:
+        reads: Input LazyFrame, optionally filtered or transformed.
+        sequence: A String column name or expression, such as a window.
+
+    Returns:
+        A DataFrame with UInt32 `position` and UInt64 `A`, `C`, `G`, `T`
+        and `N` columns, one row per position.
+
+    Example:
+        >>> reads = pl.LazyFrame({"seq": ["ACN", "aR", None]})
+        >>> reads.pipe(base_composition, "seq").rows()
+        [(0, 2, 0, 0, 0, 0), (1, 0, 1, 0, 0, 1), (2, 0, 0, 0, 0, 1)]
+    """
+    seq = pl.col(sequence) if isinstance(sequence, str) else sequence
+    counts = _BaseComposition()
+    for batch in reads.select(seq).collect_batches(engine="streaming"):
+        ((offsets, data),) = _buffers([batch.to_series()])
+        counts.push(offsets, data)
+    return pl.DataFrame(
+        counts.counts(), schema={base: pl.UInt64 for base in "ACGTN"}, orient="row"
+    ).with_row_index("position")
