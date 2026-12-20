@@ -77,7 +77,7 @@ def write(
     overwrite: bool,
     batches: Iterable[tuple[int, dict[str, tuple[bytes, bytes]]]],
 ) -> None: ...
-def encode_fastx(
+def encode_cbq(
     inputs: list[_Path],
     path: _Path,
     segments: int,

@@ -29,7 +29,7 @@ Writing:
 
 - `write_cbq` writes a DataFrame.
 - `sink_cbq` streams a LazyFrame.
-- `encode_fastx` converts FASTA/FASTQ files without going through Polars.
+- `encode_cbq` converts FASTA/FASTQ files without going through Polars.
 
 ## Schema
 
@@ -308,10 +308,10 @@ from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
 from ._native import inspect as _inspect
-from ._write import encode_fastx, sink_cbq, write_cbq
+from ._write import encode_cbq, sink_cbq, write_cbq
 
 __all__ = [
-    "encode_fastx",
+    "encode_cbq",
     "write_cbq",
     "sink_cbq",
     "CbqInfo",

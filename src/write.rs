@@ -157,7 +157,7 @@ pub fn write(
 /// segment, or one input holding `segments` interleaved records per sample.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-pub fn encode_fastx(
+pub fn encode_cbq(
     py: Python<'_>,
     inputs: Vec<PathBuf>,
     path: PathBuf,

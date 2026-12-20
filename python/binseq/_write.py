@@ -7,7 +7,7 @@ from pathlib import Path
 import polars as pl
 import pyarrow as pa
 
-from ._native import encode_fastx as _encode_fastx
+from ._native import encode_cbq as _encode_cbq
 from ._native import write as _write
 
 
@@ -185,7 +185,7 @@ def _write_frames(frames, schema, path, metadata, overwrite):
     )
 
 
-def encode_fastx(
+def encode_cbq(
     inputs: str | Path | Sequence[str | Path],
     path: str | Path,
     *,
@@ -228,7 +228,7 @@ def encode_fastx(
     Example:
         >>> import tempfile
         >>> out = Path(tempfile.mkdtemp()) / "subset.cbq"
-        >>> encode_fastx(
+        >>> encode_cbq(
         ...     ["tests/data/subset_R1.fastq.gz", "tests/data/subset_R2.fastq.gz"],
         ...     out,
         ...     metadata={"segments": "R1,R2"},
@@ -238,7 +238,7 @@ def encode_fastx(
     """
     paths = [inputs] if isinstance(inputs, (str, Path)) else list(inputs)
     if not paths:
-        raise ValueError("encode_fastx needs at least one input")
+        raise ValueError("encode_cbq needs at least one input")
     if interleaved != 1 and len(paths) != 1:
         raise ValueError("interleaved needs exactly one input")
     if not 1 <= interleaved <= 255 or len(paths) > 255:
@@ -246,7 +246,7 @@ def encode_fastx(
     segments = interleaved * len(paths)
     if threads < 0:
         raise ValueError("threads must be non-negative")
-    _encode_fastx(
+    _encode_cbq(
         [Path(p) for p in paths],
         Path(path).absolute(),
         segments,
