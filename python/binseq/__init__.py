@@ -7,25 +7,29 @@ needs BINSEQ 0.12.0 or later to read. Examples run from the repository root.
 
 Reading:
 
-- `scan_cbq` scans a file lazily, decoding only the projected columns.
-- `read_cbq` loads a whole file eagerly.
+- `scan_cbq` scans one or more files lazily, decoding only the projected
+  columns.
+- `read_cbq` loads whole files eagerly.
 - `fetch_cbq` fetches sparse records by zero-based ID.
 - `inspect_cbq` reads counts and metadata without decoding records.
 
 Sequence features:
 
 - `gc_fraction` computes per-read GC content as a Polars expression.
+- `revcomp` reverse complements sequences as a Polars expression.
 - `segment` selects a sequence window. Its `Segment.gc_fraction` and
   `Segment.contains` features combine with `expr` into a Struct expression.
 - `scan_features` computes window features during the CBQ scan.
 - `grep` matches literal, regex or fuzzy IUPAC patterns across segments.
 - `match_patterns` returns the matching pattern IDs for each record.
 - `count_patterns` returns a lazy table of per-pattern record counts.
+- `base_composition` counts bases at each position of a sequence column.
 
 Writing:
 
 - `write_cbq` writes a DataFrame.
 - `sink_cbq` streams a LazyFrame.
+- `encode_cbq` converts FASTA/FASTQ files without going through Polars.
 
 ## Schema
 
@@ -77,17 +81,17 @@ requires only sequence lengths. Selecting one mate's sequence decompresses the
 sequence attribute shared by all segments and its dependencies. Only the
 requested mate is exported.
 
-The streaming reader combines consecutive small blocks until it reaches
-8,192 records or 8 MiB of projected values at a block boundary. A pushed
-row limit can end a batch earlier. Rust releases the GIL
+Without a pushed row limit, the reader memory-maps an indexed file and
+decodes groups of blocks in parallel on all cores, keeping file order.
+Unindexed files, and scans with a pushed row limit, use a sequential
+reader that combines consecutive small blocks until it reaches 8,192
+records or 8 MiB of projected values at a block boundary. Rust releases the GIL
 while decoding and packing Arrow-compatible column buffers. Buffers are copied
 into Python bytes and passed through PyArrow, avoiding Python objects per read.
 Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
 the scan early, which also skips validation of the remaining blocks and trailer.
 
-With a pushed sequence filter and no pushed row limit, the reader can
-memory-map an indexed file and decode groups of blocks in parallel. For
-single-literal fixed greps on sequence columns joined by AND, Rust can
+For single-literal fixed greps on sequence columns joined by AND, Rust can
 test each record before copying its sequence into Arrow. Polars applies
 the other AND terms, and filters without such greps, in file order. The reader then
 decodes the remaining projected attributes only for blocks with matches.
@@ -124,6 +128,13 @@ index. Use `info.version`, `info.num_segments`, `info.num_records`,
 `info.num_blocks`, `info.has_headers`, `info.has_qualities`, `info.has_flags`
 and `info.metadata` without decoding records. Inspection requires an intact
 index. It cannot detect corruption inside compressed record data.
+
+## Threads
+
+Scans, writes and `encode_cbq(threads=0)` share one thread pool, sized to
+the available cores. Like `POLARS_MAX_THREADS`, set `BINSEQ_MAX_THREADS`
+before importing `binseq` to cap it; `binseq.thread_pool_size()` reports
+the size. Polars keeps its own pool for the expressions in a query.
 
 ## Compute features on a sequence window
 
@@ -292,10 +303,11 @@ import polars as pl
 import pyarrow as pa
 from polars.io.plugins import register_io_source
 
-from ._expr import Feature, Segment, expr, gc_fraction, segment
+from ._expr import Feature, Segment, expr, gc_fraction, revcomp, segment
 from ._features import scan_features
 from ._grep import (
     _push_literals,
+    base_composition,
     count_patterns,
     grep,
     match_patterns,
@@ -304,9 +316,12 @@ from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
 from ._native import inspect as _inspect
-from ._write import sink_cbq, write_cbq
+from ._native import thread_pool_size
+from ._write import encode_cbq, sink_cbq, write_cbq
 
 __all__ = [
+    "encode_cbq",
+    "thread_pool_size",
     "write_cbq",
     "sink_cbq",
     "CbqInfo",
@@ -318,9 +333,11 @@ __all__ = [
     "segment",
     "expr",
     "gc_fraction",
+    "revcomp",
     "grep",
     "match_patterns",
     "count_patterns",
+    "base_composition",
     "Segment",
     "Feature",
 ]
@@ -418,27 +435,66 @@ def _filtered_frames(reader, predicate, fields, inputs, missing, names):
         yield hits.select(names) if names else pl.DataFrame(height=hits.height)
 
 
-def scan_cbq(path: str | Path) -> pl.LazyFrame:
-    """Scan a local CBQ file lazily, keeping all segments of a record on one row.
+def scan_cbq(
+    source: str | Path | Iterable[str | Path],
+    *,
+    include_file_paths: str | None = None,
+) -> pl.LazyFrame:
+    """Scan local CBQ files lazily, keeping all segments of a record on one row.
 
     The header and metadata are read up front to discover the schema. Each
     execution opens a new reader and decodes only the projected columns.
     Filters are applied to decoded batches and a pushed row limit can stop
     the scan early. Sequence filters may memory-map indexed files for
-    parallel decoding. Keep the file unchanged during the scan.
+    parallel decoding. Keep the files unchanged during the scan.
+
+    Several files are scanned in the given order and must share one schema:
+    the same segments and stored fields. `record_id` restarts at zero in
+    each file, so add `include_file_paths` to tell records apart.
 
     Args:
-        path: Local CBQ v1 or v2 file.
+        source: Local CBQ v1 or v2 file, or several of them.
+        include_file_paths: Name of a String column holding each record's
+            source path, as given.
 
     Returns:
         A LazyFrame with `record_id`, `flag`, `length_N`, `sequence_N`,
-        `quality_N`, `header_N` and `tags` columns, as stored in the file.
+        `quality_N`, `header_N` and `tags` columns, as stored in the files.
+
+    Raises:
+        ValueError: No files are given, their schemas differ, or
+            `include_file_paths` names an existing column.
 
     Example:
         >>> reads = scan_cbq("tests/data/subset.cbq")
         >>> reads.select("record_id", "sequence_1").head(2).collect().height
         2
+        >>> both = scan_cbq(["tests/data/subset.cbq"] * 2, include_file_paths="path")
+        >>> both.group_by("path").len().collect()["len"].to_list()
+        [49786]
     """
+    paths = [source] if isinstance(source, (str, Path)) else list(source)
+    if not paths:
+        raise ValueError("scan_cbq needs at least one path")
+    frames = [_scan_file(path) for path in paths]
+    schema = frames[0].collect_schema()
+    for path, frame in zip(paths[1:], frames[1:]):
+        if frame.collect_schema() != schema:
+            raise ValueError(
+                f"CBQ schema of {path} differs from {paths[0]}: "
+                f"{dict(frame.collect_schema())} != {dict(schema)}"
+            )
+    if include_file_paths is not None:
+        if include_file_paths in schema:
+            raise ValueError(f"Column {include_file_paths!r} already exists")
+        frames = [
+            frame.with_columns(pl.lit(str(path)).alias(include_file_paths))
+            for path, frame in zip(paths, frames)
+        ]
+    return frames[0] if len(frames) == 1 else pl.concat(frames)
+
+
+def _scan_file(path: str | Path) -> pl.LazyFrame:
     path = Path(path).absolute()
     fields = dict(_Scan(path).schema())
     schema = {name: _TYPES[kind][0] for name, kind in fields.items()}
@@ -446,21 +502,24 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
     def source(with_columns, predicate, n_rows, batch_size):
         names = list(schema) if with_columns is None else with_columns
         selected = [(name, fields[name]) for name in names]
-        if predicate is not None and n_rows is None:
-            roots = set(predicate.meta.root_names())
+        if n_rows is None:
+            # Decode block ranges in parallel; a row limit stays sequential to stop early.
+            inputs, missing = names or ["record_id"], []
+            patterns, residual = [], predicate
+            roots = set() if predicate is None else set(predicate.meta.root_names())
             if any(name.startswith("sequence_") for name in roots):
                 inputs = ["record_id", *sorted(roots - {"record_id"})]
                 missing = [name for name in names if name not in inputs]
                 patterns, residual = _push_literals(predicate)
-                try:
-                    filtered = _FilteredScan(path, inputs, missing, patterns)
-                except OSError:
-                    pass  # The sequential reader also supports unindexed files.
-                else:
-                    yield from _filtered_frames(
-                        filtered, residual, fields, inputs, missing, names
-                    )
-                    return
+            try:
+                filtered = _FilteredScan(path, inputs, missing, patterns)
+            except OSError:
+                pass  # The sequential reader also supports unindexed files.
+            else:
+                yield from _filtered_frames(
+                    filtered, residual, fields, inputs, missing, names
+                )
+                return
 
         reader = _Scan(path)
         reader.project(names)
@@ -479,18 +538,24 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
     )
 
 
-def read_cbq(path: str | Path) -> pl.DataFrame:
-    """Load all records and attributes of a local CBQ file.
+def read_cbq(
+    source: str | Path | Iterable[str | Path],
+    *,
+    include_file_paths: str | None = None,
+) -> pl.DataFrame:
+    """Load all records and attributes of local CBQ files.
 
-    Equivalent to `scan_cbq(path).collect()`.
+    Equivalent to `scan_cbq(source, include_file_paths=...).collect()`.
 
     Args:
-        path: Local CBQ v1 or v2 file.
+        source: Local CBQ v1 or v2 file, or several with one schema.
+        include_file_paths: Name of a String column holding each record's
+            source path, as given.
 
     Returns:
         An eager DataFrame with the `scan_cbq` schema.
     """
-    return scan_cbq(path).collect()
+    return scan_cbq(source, include_file_paths=include_file_paths).collect()
 
 
 @dataclass(frozen=True)

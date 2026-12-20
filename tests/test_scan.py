@@ -1,4 +1,7 @@
 import gzip
+import os
+import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -33,20 +36,13 @@ def test_paired_fastq_roundtrip():
 
 def test_lazy_projection(monkeypatch):
     projected = []
-    native = binseq._Scan
+    native = binseq._FilteredScan
 
-    class Trace:
-        def __init__(self, path):
-            self.reader = native(path)
+    def trace(path, inputs, names, patterns):
+        projected.append(inputs)
+        return native(path, inputs, names, patterns)
 
-        def __getattr__(self, name):
-            return getattr(self.reader, name)
-
-        def project(self, names):
-            projected.append(names)
-            self.reader.project(names)
-
-    monkeypatch.setattr(binseq, "_Scan", Trace)
+    monkeypatch.setattr(binseq, "_FilteredScan", trace)
     q = binseq.scan_cbq(CBQ).select(pl.col("length_2").mean())
     assert projected == []
     assert q.collect().item() == 90
@@ -137,3 +133,44 @@ def test_inspect_ignores_block_size_cap(tmp_path):
     path = tmp_path / "huge_block.cbq"
     path.write_bytes(data)
     assert binseq.inspect_cbq(path).num_records == 24893
+
+
+def test_multi_file_scan(tmp_path):
+    copy = tmp_path / "copy.cbq"
+    copy.write_bytes(CBQ.read_bytes())
+    one = binseq.read_cbq(CBQ)
+    both = binseq.read_cbq([CBQ, copy], include_file_paths="path")
+    assert both.height == 2 * one.height
+    assert both["path"].unique(maintain_order=True).to_list() == [str(CBQ), str(copy)]
+    # record_id restarts per file; rows keep file order.
+    assert_frame_equal(both.drop("path")[one.height :], one)
+    # Filters and limits still push into each file.
+    hits = binseq.scan_cbq([CBQ, copy]).filter(binseq.grep("sequence_1", "ACGTAC"))
+    assert (
+        hits.collect().height
+        == 2 * one.filter(binseq.grep("sequence_1", "ACGTAC")).height
+    )
+    assert binseq.scan_cbq([CBQ, copy]).head(3).collect().height == 3
+
+
+def test_multi_file_scan_errors():
+    with pytest.raises(ValueError, match="at least one"):
+        binseq.scan_cbq([])
+    with pytest.raises(ValueError, match="differs"):
+        binseq.scan_cbq([CBQ, DATA / "launch-v2.cbq"])
+    with pytest.raises(ValueError, match="already exists"):
+        binseq.scan_cbq(CBQ, include_file_paths="sequence_1")
+
+
+def test_thread_limit_env():
+    def run(env):
+        code = "import binseq; print(binseq.thread_pool_size())"
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+
+    assert run({"BINSEQ_MAX_THREADS": "3"}).stdout.strip() == "3"
+    assert "positive integer" in run({"BINSEQ_MAX_THREADS": "0"}).stderr

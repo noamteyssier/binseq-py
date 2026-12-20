@@ -5,6 +5,7 @@ from typing import Literal
 import polars as pl
 import pyarrow as pa
 
+from ._native import BaseComposition as _BaseComposition
 from ._native import Matcher
 
 
@@ -220,17 +221,29 @@ class _MatchIds:
         )
 
 
-def match_patterns(sequence: _Targets, patterns: _Strings) -> pl.Expr:
-    """Return the zero-based IDs of exact literal matches in each record.
+def match_patterns(
+    sequence: _Targets, patterns: _Strings, *, max_mismatches: int = 0
+) -> pl.Expr:
+    """Return the zero-based IDs of literal matches in each record.
 
     IDs are positions in the supplied pattern list, in ascending order.
     Each ID appears once per row even for repeated hits across targets.
     Overlapping matches and duplicate library entries keep distinct IDs.
     Null targets are skipped. A row with no matches yields an empty list.
 
+    With `max_mismatches=1`, every window of each target is looked up in a
+    seqhash index of the patterns and their one-substitution variants
+    (A, C, G, T or N). Windows within one substitution of two patterns are
+    ambiguous and dropped. Searching whole reads against a large library
+    finds chance hits, so slice the target to the expected window.
+
     Args:
         sequence: One or more String or Binary columns or expressions.
         patterns: Nonempty case-sensitive literal strings, in library order.
+            With `max_mismatches=1` they must be uppercase ACGTN of one
+            length.
+        max_mismatches: 0 for exact matching (Aho-Corasick) or 1 for at
+            most one substitution (seqhash).
 
     Returns:
         A List(UInt32) expression named `pattern_id`. Use
@@ -240,6 +253,8 @@ def match_patterns(sequence: _Targets, patterns: _Strings) -> pl.Expr:
         >>> df = pl.DataFrame({"seq": ["AAAA", "AC", None]})
         >>> df.select(match_patterns("seq", ["AA", "A", "AA"])).to_series().to_list()
         [[0, 1, 2], [1], []]
+        >>> df.select(match_patterns("seq", ["AC", "GG"], max_mismatches=1)).to_series().to_list()
+        [[0], [0], []]
     """
     targets = [sequence] if isinstance(sequence, (str, pl.Expr)) else list(sequence)
     if not targets:
@@ -247,7 +262,9 @@ def match_patterns(sequence: _Targets, patterns: _Strings) -> pl.Expr:
     pats = _strings(patterns)
     if not all(isinstance(p, str) for p in pats):
         raise TypeError("Patterns must be strings")
-    spec = (pats, "ids", 0, False, None)
+    if max_mismatches not in (0, 1):
+        raise ValueError("max_mismatches must be 0 or 1")
+    spec = (pats, "mismatch" if max_mismatches else "ids", 0, False, None)
     return pl.map_batches(
         targets, _MatchIds(spec), return_dtype=pl.List(pl.UInt32), is_elementwise=True
     ).alias("pattern_id")
@@ -259,6 +276,7 @@ def count_patterns(
     patterns: _Strings,
     *,
     names: _Strings | None = None,
+    max_mismatches: int = 0,
 ) -> pl.LazyFrame:
     """Count matching records per literal in a lazy Polars query.
 
@@ -271,6 +289,7 @@ def count_patterns(
         sequence: One or more String or Binary columns or expressions.
         patterns: Nonempty case-sensitive literal strings in library order.
         names: Optional string labels aligned with the patterns.
+        max_mismatches: Passed to `match_patterns`.
 
     Returns:
         A LazyFrame with optional `name`, `pattern` and UInt64 `count` columns.
@@ -282,7 +301,7 @@ def count_patterns(
         [('AA', 1), ('A', 2), ('G', 0)]
     """
     pats = _strings(patterns)
-    matches = match_patterns(sequence, pats)
+    matches = match_patterns(sequence, pats, max_mismatches=max_mismatches)
     labels = {}
     if names is not None:
         ids = _strings(names)
@@ -304,3 +323,36 @@ def count_patterns(
     return library.join(
         counts, on="pattern_id", how="left", maintain_order="left"
     ).select(*labels, "pattern", pl.col("count").fill_null(0))
+
+
+def base_composition(
+    reads: pl.LazyFrame, sequence: str | pl.Expr = "sequence_1"
+) -> pl.DataFrame:
+    """Count A, C, G, T and N at each sequence position.
+
+    Use directly or with `LazyFrame.pipe`. The query is streamed in batches,
+    so filters, slices and `head` apply before counting. Bases are
+    case-insensitive. Ambiguity codes and other characters count as N.
+    Positions extend to the longest sequence. Null sequences are skipped.
+
+    Args:
+        reads: Input LazyFrame, optionally filtered or transformed.
+        sequence: A String column name or expression, such as a window.
+
+    Returns:
+        A DataFrame with UInt32 `position` and UInt64 `A`, `C`, `G`, `T`
+        and `N` columns, one row per position.
+
+    Example:
+        >>> reads = pl.LazyFrame({"seq": ["ACN", "aR", None]})
+        >>> reads.pipe(base_composition, "seq").rows()
+        [(0, 2, 0, 0, 0, 0), (1, 0, 1, 0, 0, 1), (2, 0, 0, 0, 0, 1)]
+    """
+    seq = pl.col(sequence) if isinstance(sequence, str) else sequence
+    counts = _BaseComposition()
+    for batch in reads.select(seq).collect_batches(engine="streaming"):
+        ((offsets, data),) = _buffers([batch.to_series()])
+        counts.push(offsets, data)
+    return pl.DataFrame(
+        counts.counts(), schema={base: pl.UInt64 for base in "ACGTN"}, orient="row"
+    ).with_row_index("position")

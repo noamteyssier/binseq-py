@@ -124,3 +124,28 @@ def test_output_mode_respects_umask(tmp_path):
         assert path.stat().st_mode & 0o777 == 0o644
     finally:
         os.umask(old)
+
+
+def test_parallel_groups_keep_order_and_first_error(tmp_path):
+    # ~40 MB of sequence spans several parallel groups of at least 4 MiB each.
+    n = 200_000
+    seqs = pl.Series("sequence_1", ["ACGT" * 50]).extend_constant("ACGT" * 50, n - 1)
+    frame = (
+        pl.DataFrame([seqs])
+        .with_columns(
+            pl.int_range(n).cast(pl.String).alias("sequence_1") + pl.col("sequence_1")
+        )
+        .with_columns(pl.col("sequence_1").str.replace_all(r"\d", "A"))
+    )
+    out = tmp_path / "big.cbq"
+    bq.write_cbq(frame, out)
+    assert_frame_equal(bq.read_cbq(out).select("sequence_1"), frame)
+
+    bad = frame.with_columns(
+        pl.when(pl.int_range(n).is_in([150_000, 30_000]))
+        .then(pl.lit("é"))
+        .otherwise(pl.col("sequence_1"))
+        .alias("sequence_1")
+    )
+    with pytest.raises(ValueError, match="row 30000 "):
+        bq.write_cbq(bad, tmp_path / "bad.cbq", overwrite=True)

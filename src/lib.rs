@@ -2,6 +2,7 @@ mod features;
 mod fetch;
 mod filtered;
 mod grep;
+mod threads;
 mod write;
 use std::{fs::File, path::PathBuf};
 
@@ -198,14 +199,74 @@ impl Field {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    threads::init()?;
+    module.add_function(wrap_pyfunction!(threads::thread_pool_size, module)?)?;
     module.add_function(wrap_pyfunction!(write::write, module)?)?;
+    module.add_function(wrap_pyfunction!(write::encode_cbq, module)?)?;
     module.add_class::<features::FeatureScan>()?;
     module.add_class::<features::OrderedScan>()?;
     module.add_class::<filtered::FilteredScan>()?;
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
+    module.add_function(wrap_pyfunction!(reverse_complement, module)?)?;
+    module.add_class::<BaseComposition>()?;
     module.add_function(wrap_pyfunction!(fetch::fetch, module)?)?;
     module.add_class::<Scan>()
+}
+
+/// Reverse complement each value of an Arrow large string column.
+/// Lengths are unchanged, so the caller reuses its offsets and validity.
+#[pyfunction]
+fn reverse_complement(py: Python<'_>, offsets: &[u8], data: &[u8]) -> PyResult<Vec<u8>> {
+    if !data.is_ascii() {
+        return Err(PyValueError::new_err(
+            "Reverse complement expects ASCII sequences",
+        ));
+    }
+    py.detach(|| {
+        let mut out = data.to_vec();
+        let mut starts = offsets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_ne_bytes(*b) as usize);
+        let mut start = starts.next().unwrap_or(0);
+        for end in starts {
+            let seq = out
+                .get_mut(start..end)
+                .ok_or_else(|| PyValueError::new_err("Invalid string offsets"))?;
+            binseq::utils::reverse_complement(seq);
+            start = end;
+        }
+        Ok(out)
+    })
+}
+
+/// Accumulates per-position A/C/G/T/N counts over Arrow string batches.
+#[pyclass]
+#[derive(Default)]
+struct BaseComposition(binseq::utils::BaseComposition);
+
+#[pymethods]
+impl BaseComposition {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&mut self, py: Python<'_>, offsets: &[u8], data: &[u8]) -> PyResult<()> {
+        let rows = (offsets.len() / 8).saturating_sub(1);
+        py.detach(|| {
+            for row in 0..rows {
+                self.0.push(grep::sequence(offsets, data, row)?);
+            }
+            Ok(())
+        })
+    }
+
+    fn counts(&self) -> Vec<[usize; 5]> {
+        self.0.counts().to_vec()
+    }
 }
 
 #[pyfunction]

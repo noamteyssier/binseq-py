@@ -167,6 +167,7 @@ def test_literal_pushdown(monkeypatch, engine):
     monkeypatch.setattr(binseq, "_FilteredScan", trace)
     reads = scan_cbq(Path(__file__).resolve().parent / "data/subset.cbq")
     data = reads.collect()
+    plans.clear()  # Unlimited plain scans also decode in parallel, without literals.
     first = grep("sequence_1", "CCG", rc=True)
     second = grep(pl.col("sequence_2"), "TT")
     bounds = (pl.col("record_id") >= 1000) & (pl.col("record_id") < 20000)
@@ -340,3 +341,38 @@ def test_match_pattern_grouping(engine):
         result["len"].to_list()
         == reads.pipe(count_patterns, targets, patterns).collect()["count"].to_list()
     )
+
+
+def _one_off_ids(seq, patterns):
+    """Reference: per window, the unique pattern within one substitution."""
+    unique = list(dict.fromkeys(patterns))
+    hits = set()
+    k = len(unique[0])
+    for i in range(len(seq) - k + 1):
+        window = seq[i : i + k]
+        near = [p for p in unique if sum(a != b for a, b in zip(p, window)) <= 1]
+        exact = [p for p in near if p == window]
+        best = exact or near
+        if len(best) == 1:
+            hits.update(j for j, p in enumerate(patterns) if p == best[0])
+    return sorted(hits)
+
+
+def test_match_patterns_one_mismatch():
+    # ACGT/ACGA are one apart: ACGC is ambiguous, exact ACGA wins over ACGT.
+    patterns = ["ACGT", "ACGA", "TTTT", "ACGT"]
+    reads = ["ACGT", "ACGC", "ACGA", "TTNT", "GGTTTAGG", "acgt", "ACG", "", None]
+    df = pl.DataFrame({"seq": reads})
+    got = df.select(match_patterns("seq", patterns, max_mismatches=1))
+    expected = [_one_off_ids(r or "", patterns) for r in reads]
+    assert got["pattern_id"].to_list() == expected
+    assert expected[:5] == [[0, 3], [], [1], [2], [2]]
+
+    lazy = df.lazy().pipe(count_patterns, "seq", patterns, max_mismatches=1)
+    assert lazy.collect()["count"].to_list() == [1, 1, 2, 1]
+
+    for bad in (["ACGT", "ACG"], ["acgt"], ["ACGR"]):
+        with pytest.raises(ValueError, match="max_mismatches=1"):
+            match_patterns("seq", bad, max_mismatches=1)
+    with pytest.raises(ValueError, match="0 or 1"):
+        match_patterns("seq", ["ACGT"], max_mismatches=2)

@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 
 import polars as pl
+import pyarrow as pa
+
+from ._native import reverse_complement as _reverse_complement
 
 
 def gc_fraction(sequence: str | pl.Expr) -> pl.Expr:
@@ -25,6 +28,48 @@ def gc_fraction(sequence: str | pl.Expr) -> pl.Expr:
     seq = pl.col(sequence) if isinstance(sequence, str) else sequence
     length = seq.str.len_bytes()
     return seq.str.count_matches("[GCgc]") / pl.when(length > 0).then(length)
+
+
+def _revcomp(column: pl.Series) -> pl.Series:
+    if column.dtype != pl.String:
+        raise TypeError("revcomp expects a String column")
+    array = column.to_arrow()
+    if array.offset:
+        array = pa.concat_arrays([array])
+    validity, offsets, data = array.buffers()
+    out = _reverse_complement(bytes(offsets), bytes(data or b""))
+    return pl.Series(
+        column.name,
+        pa.Array.from_buffers(
+            array.type, len(array), [validity, offsets, pa.py_buffer(out)]
+        ),
+    )
+
+
+def revcomp(sequence: str | pl.Expr) -> pl.Expr:
+    """Reverse complement each sequence.
+
+    IUPAC codes swap with their complements (R/Y, K/M, B/V, D/H) and case is
+    preserved. N, S, W and other characters, including U, stay unchanged.
+    Nulls stay null.
+
+    Args:
+        sequence: A column name or a String expression of ASCII sequences.
+
+    Returns:
+        A String expression with the input's name.
+
+    Raises:
+        ValueError: A sequence is not ASCII.
+
+    Example:
+        >>> import polars as pl
+        >>> df = pl.DataFrame({"s": ["ACGTN", "acgR", None]})
+        >>> df.select(revcomp("s"))["s"].to_list()
+        ['NACGT', 'Ycgt', None]
+    """
+    seq = pl.col(sequence) if isinstance(sequence, str) else sequence
+    return seq.map_batches(_revcomp, return_dtype=pl.String, is_elementwise=True)
 
 
 def _integer(name: str, value: int, low: int = 0, high: int = 2**32 - 1) -> None:
