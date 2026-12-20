@@ -153,13 +153,14 @@ pub fn write(
     })
 }
 
-/// Encodes FASTA/FASTQ files (plain or compressed) to CBQ: one input per
-/// segment, or one input holding `segments` interleaved records per sample.
+/// Encodes groups of FASTA/FASTQ files (plain or compressed) to CBQ, one group
+/// after another: each group holds one file per segment, or one file holding
+/// `segments` interleaved records per sample.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_cbq(
     py: Python<'_>,
-    inputs: Vec<PathBuf>,
+    inputs: Vec<Vec<PathBuf>>,
     path: PathBuf,
     segments: u8,
     headers: bool,
@@ -177,11 +178,11 @@ pub fn encode_cbq(
         builder = builder.metadata(key, value);
     }
     atomic_write(&path, overwrite, |file| {
-        let encoder = builder.encode_fastx(file).threads(threads).ordered(ordered);
-        let encoder = match inputs.as_slice() {
-            [input] => encoder.input(input),
-            _ => encoder.inputs(&inputs),
-        };
+        let encoder = builder
+            .encode_fastx(file)
+            .input_groups(&inputs)
+            .threads(threads)
+            .ordered(ordered);
         py.detach(|| encoder.run()).map_err(super::invalid)
     })
 }
