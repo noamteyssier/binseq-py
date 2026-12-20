@@ -137,3 +137,30 @@ def test_inspect_ignores_block_size_cap(tmp_path):
     path = tmp_path / "huge_block.cbq"
     path.write_bytes(data)
     assert binseq.inspect_cbq(path).num_records == 24893
+
+
+def test_multi_file_scan(tmp_path):
+    copy = tmp_path / "copy.cbq"
+    copy.write_bytes(CBQ.read_bytes())
+    one = binseq.read_cbq(CBQ)
+    both = binseq.read_cbq([CBQ, copy], include_file_paths="path")
+    assert both.height == 2 * one.height
+    assert both["path"].unique(maintain_order=True).to_list() == [str(CBQ), str(copy)]
+    # record_id restarts per file; rows keep file order.
+    assert_frame_equal(both.drop("path")[one.height :], one)
+    # Filters and limits still push into each file.
+    hits = binseq.scan_cbq([CBQ, copy]).filter(binseq.grep("sequence_1", "ACGTAC"))
+    assert (
+        hits.collect().height
+        == 2 * one.filter(binseq.grep("sequence_1", "ACGTAC")).height
+    )
+    assert binseq.scan_cbq([CBQ, copy]).head(3).collect().height == 3
+
+
+def test_multi_file_scan_errors():
+    with pytest.raises(ValueError, match="at least one"):
+        binseq.scan_cbq([])
+    with pytest.raises(ValueError, match="differs"):
+        binseq.scan_cbq([CBQ, DATA / "launch-v2.cbq"])
+    with pytest.raises(ValueError, match="already exists"):
+        binseq.scan_cbq(CBQ, include_file_paths="sequence_1")

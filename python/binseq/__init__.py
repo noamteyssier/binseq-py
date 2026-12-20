@@ -7,8 +7,9 @@ needs BINSEQ 0.12.0 or later to read. Examples run from the repository root.
 
 Reading:
 
-- `scan_cbq` scans a file lazily, decoding only the projected columns.
-- `read_cbq` loads a whole file eagerly.
+- `scan_cbq` scans one or more files lazily, decoding only the projected
+  columns.
+- `read_cbq` loads whole files eagerly.
 - `fetch_cbq` fetches sparse records by zero-based ID.
 - `inspect_cbq` reads counts and metadata without decoding records.
 
@@ -422,27 +423,66 @@ def _filtered_frames(reader, predicate, fields, inputs, missing, names):
         yield hits.select(names) if names else pl.DataFrame(height=hits.height)
 
 
-def scan_cbq(path: str | Path) -> pl.LazyFrame:
-    """Scan a local CBQ file lazily, keeping all segments of a record on one row.
+def scan_cbq(
+    source: str | Path | Iterable[str | Path],
+    *,
+    include_file_paths: str | None = None,
+) -> pl.LazyFrame:
+    """Scan local CBQ files lazily, keeping all segments of a record on one row.
 
     The header and metadata are read up front to discover the schema. Each
     execution opens a new reader and decodes only the projected columns.
     Filters are applied to decoded batches and a pushed row limit can stop
     the scan early. Sequence filters may memory-map indexed files for
-    parallel decoding. Keep the file unchanged during the scan.
+    parallel decoding. Keep the files unchanged during the scan.
+
+    Several files are scanned in the given order and must share one schema:
+    the same segments and stored fields. `record_id` restarts at zero in
+    each file, so add `include_file_paths` to tell records apart.
 
     Args:
-        path: Local CBQ v1 or v2 file.
+        source: Local CBQ v1 or v2 file, or several of them.
+        include_file_paths: Name of a String column holding each record's
+            source path, as given.
 
     Returns:
         A LazyFrame with `record_id`, `flag`, `length_N`, `sequence_N`,
-        `quality_N`, `header_N` and `tags` columns, as stored in the file.
+        `quality_N`, `header_N` and `tags` columns, as stored in the files.
+
+    Raises:
+        ValueError: No files are given, their schemas differ, or
+            `include_file_paths` names an existing column.
 
     Example:
         >>> reads = scan_cbq("tests/data/subset.cbq")
         >>> reads.select("record_id", "sequence_1").head(2).collect().height
         2
+        >>> both = scan_cbq(["tests/data/subset.cbq"] * 2, include_file_paths="path")
+        >>> both.group_by("path").len().collect()["len"].to_list()
+        [49786]
     """
+    paths = [source] if isinstance(source, (str, Path)) else list(source)
+    if not paths:
+        raise ValueError("scan_cbq needs at least one path")
+    frames = [_scan_file(path) for path in paths]
+    schema = frames[0].collect_schema()
+    for path, frame in zip(paths[1:], frames[1:]):
+        if frame.collect_schema() != schema:
+            raise ValueError(
+                f"CBQ schema of {path} differs from {paths[0]}: "
+                f"{dict(frame.collect_schema())} != {dict(schema)}"
+            )
+    if include_file_paths is not None:
+        if include_file_paths in schema:
+            raise ValueError(f"Column {include_file_paths!r} already exists")
+        frames = [
+            frame.with_columns(pl.lit(str(path)).alias(include_file_paths))
+            for path, frame in zip(paths, frames)
+        ]
+    return frames[0] if len(frames) == 1 else pl.concat(frames)
+
+
+def _scan_file(path: str | Path) -> pl.LazyFrame:
     path = Path(path).absolute()
     fields = dict(_Scan(path).schema())
     schema = {name: _TYPES[kind][0] for name, kind in fields.items()}
@@ -483,18 +523,24 @@ def scan_cbq(path: str | Path) -> pl.LazyFrame:
     )
 
 
-def read_cbq(path: str | Path) -> pl.DataFrame:
-    """Load all records and attributes of a local CBQ file.
+def read_cbq(
+    source: str | Path | Iterable[str | Path],
+    *,
+    include_file_paths: str | None = None,
+) -> pl.DataFrame:
+    """Load all records and attributes of local CBQ files.
 
-    Equivalent to `scan_cbq(path).collect()`.
+    Equivalent to `scan_cbq(source, include_file_paths=...).collect()`.
 
     Args:
-        path: Local CBQ v1 or v2 file.
+        source: Local CBQ v1 or v2 file, or several with one schema.
+        include_file_paths: Name of a String column holding each record's
+            source path, as given.
 
     Returns:
         An eager DataFrame with the `scan_cbq` schema.
     """
-    return scan_cbq(path).collect()
+    return scan_cbq(source, include_file_paths=include_file_paths).collect()
 
 
 @dataclass(frozen=True)
