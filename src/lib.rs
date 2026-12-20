@@ -2,6 +2,7 @@ mod features;
 mod fetch;
 mod filtered;
 mod grep;
+mod threads;
 mod write;
 use std::{fs::File, path::PathBuf};
 
@@ -198,6 +199,8 @@ impl Field {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    threads::init()?;
+    module.add_function(wrap_pyfunction!(threads::thread_pool_size, module)?)?;
     module.add_function(wrap_pyfunction!(write::write, module)?)?;
     module.add_function(wrap_pyfunction!(write::encode_cbq, module)?)?;
     module.add_class::<features::FeatureScan>()?;

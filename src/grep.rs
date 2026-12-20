@@ -132,7 +132,7 @@ impl Matcher {
                 // silently uppercased.
                 let index = SeqHashBuilder::default()
                     .keep_case()
-                    .threads(0)
+                    .threads(rayon::current_num_threads())
                     .build(&parents)
                     .map_err(|e| {
                         PyValueError::new_err(format!(
