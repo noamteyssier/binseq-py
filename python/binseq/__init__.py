@@ -259,7 +259,8 @@ sample = reads.filter(r1 & r2).head(100).collect()
 binseq.write_cbq(sample, "sample.cbq", metadata={"sample": "hits"})
 ```
 
-Sequences must be ASCII. BINSEQ normalizes lowercase a/c/g/t to uppercase.
+Sequences must be ASCII. Case is preserved, so soft-masked (lowercase)
+bases round-trip exactly.
 Empty sequences are allowed and each quality must match its sequence length.
 Supply valid SAM/BAM auxiliary bytes for tags. Output uses CBQ v2 and the
 upstream codec defaults. The writer finishes the index in a temporary sibling

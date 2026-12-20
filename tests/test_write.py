@@ -51,8 +51,15 @@ def test_segments(tmp_path):
     assert result["length_1"].to_list() == [2, 0]
     assert_frame_equal(
         result.select(frame.drop("length_1").columns),
-        frame.drop("length_1").with_columns(pl.col("sequence_1").str.to_uppercase()),
+        frame.drop("length_1"),
     )
+
+
+def test_lowercase_roundtrip(tmp_path):
+    path = tmp_path / "mask.cbq"
+    seqs = ["acgtACGTnNacgt", "ACGT", "acgtnnnnACGTacgt", "a"]
+    bq.write_cbq(pl.DataFrame({"sequence_1": seqs}), path)
+    assert bq.read_cbq(path)["sequence_1"].to_list() == seqs
 
 
 @pytest.mark.parametrize(
