@@ -221,7 +221,7 @@ def encode_cbq(
         headers: Store record headers.
         qualities: Store FASTQ quality scores.
         metadata: String key-value pairs to store, as in `write_cbq`.
-        threads: Encoding threads; 0 uses all available cores.
+        threads: Encoding threads; 0 uses `thread_pool_size()`.
         ordered: Keep input order, so `record_id` follows the FASTX
             files. Unordered output is faster and not reproducible.
         overwrite: Replace an existing file.

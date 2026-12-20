@@ -272,7 +272,10 @@ pub fn encode_cbq(
         let encoder = builder
             .encode_fastx(file)
             .input_groups(&inputs)
-            .threads(threads)
+            .threads(match threads {
+                0 => rayon::current_num_threads(),
+                n => n,
+            })
             .ordered(ordered);
         py.detach(|| encoder.run()).map_err(super::invalid)
     })

@@ -1,4 +1,7 @@
 import gzip
+import os
+import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -157,3 +160,17 @@ def test_multi_file_scan_errors():
         binseq.scan_cbq([CBQ, DATA / "launch-v2.cbq"])
     with pytest.raises(ValueError, match="already exists"):
         binseq.scan_cbq(CBQ, include_file_paths="sequence_1")
+
+
+def test_thread_limit_env():
+    def run(env):
+        code = "import binseq; print(binseq.thread_pool_size())"
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+
+    assert run({"BINSEQ_MAX_THREADS": "3"}).stdout.strip() == "3"
+    assert "positive integer" in run({"BINSEQ_MAX_THREADS": "0"}).stderr

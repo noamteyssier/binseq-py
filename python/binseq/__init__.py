@@ -129,6 +129,13 @@ index. Use `info.version`, `info.num_segments`, `info.num_records`,
 and `info.metadata` without decoding records. Inspection requires an intact
 index. It cannot detect corruption inside compressed record data.
 
+## Threads
+
+Scans, writes and `encode_cbq(threads=0)` share one thread pool, sized to
+the available cores. Like `POLARS_MAX_THREADS`, set `BINSEQ_MAX_THREADS`
+before importing `binseq` to cap it; `binseq.thread_pool_size()` reports
+the size. Polars keeps its own pool for the expressions in a query.
+
 ## Compute features on a sequence window
 
 ```python
@@ -308,10 +315,12 @@ from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
 from ._native import inspect as _inspect
+from ._native import thread_pool_size
 from ._write import encode_cbq, sink_cbq, write_cbq
 
 __all__ = [
     "encode_cbq",
+    "thread_pool_size",
     "write_cbq",
     "sink_cbq",
     "CbqInfo",
