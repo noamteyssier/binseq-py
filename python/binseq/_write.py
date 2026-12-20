@@ -152,7 +152,8 @@ def sink_cbq(
 ) -> None:
     """Stream a LazyFrame into a local CBQ v2 file in order.
 
-    Batches of 8,192 rows are written as they arrive. Columns, metadata and
+    Batches are buffered until each core has about 4 MiB, then compressed
+    in parallel and appended in order. Columns, metadata and
     overwrite rules match `write_cbq`. Keep every stored field for a
     lossless copy. Operations like global sorts may still buffer in Polars.
 
