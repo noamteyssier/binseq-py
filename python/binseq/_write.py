@@ -123,7 +123,8 @@ def write_cbq(
     `record_id` and `length_N` are accepted and regenerated. Other columns
     and nulls are rejected.
 
-    Sequences must be ASCII, and lowercase acgt is stored as uppercase.
+    Sequences must be ASCII. Case is preserved, including lowercase
+    (soft-masked) acgt.
     Each quality must match its sequence length. The file is written to a
     temporary sibling and renamed when complete.
 
