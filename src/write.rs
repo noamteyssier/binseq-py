@@ -13,6 +13,7 @@ use pyo3::{
     prelude::*,
     pybacked::PyBackedBytes,
 };
+use rayon::prelude::*;
 
 #[derive(FromPyObject)]
 pub struct Layout {
@@ -43,13 +44,15 @@ impl Column<'_> {
 }
 
 impl Layout {
-    fn push<W: Write>(
+    /// Validates rows and hands them to `emit` until it returns false.
+    /// Returns whether every row was emitted.
+    fn push(
         &self,
-        writer: &mut BinseqWriter<W>,
         columns: &Columns,
         rows: usize,
         start: usize,
-    ) -> PyResult<()> {
+        mut emit: impl FnMut(SequencingRecord) -> binseq::Result<bool>,
+    ) -> PyResult<bool> {
         let column = |name: &str| {
             let (offsets, data) = columns
                 .get(name)
@@ -115,10 +118,80 @@ impl Layout {
                     .map_err(|err| PyValueError::new_err(format!("tags at row {row}: {err}")))?;
                 record = record.tags(bytes);
             }
-            writer.push(record).map_err(super::invalid)?;
+            if !emit(record).map_err(super::invalid)? {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// One Python batch: row count, buffers and the index of its first row.
+type Batch = (usize, Columns, usize);
+
+/// Settles codecs from the first records, so every worker's blocks use the same ones.
+fn sample<W: Write>(
+    layout: &Layout,
+    writer: &mut BinseqWriter<W>,
+    batches: &[Batch],
+) -> PyResult<()> {
+    let BinseqWriter::Cbq(w) = writer else {
+        return Ok(());
+    };
+    for (rows, columns, start) in batches {
+        if !layout.push(columns, *rows, *start, |r| w.push_sample(r))? {
+            break;
+        }
+    }
+    w.settle_codec_policies().map_err(super::invalid)
+}
+
+/// Encodes and compresses contiguous groups of batches in parallel, then appends
+/// them to `writer` in order.
+// ponytail: each group ends in a partial block, ingest compresses the writer's own
+// partial blocks serially; switch to ingest_deferred if that shows in profiles.
+fn flush_window<W: Write>(
+    layout: &Layout,
+    writer: &mut BinseqWriter<W>,
+    window: &mut Vec<Batch>,
+) -> PyResult<()> {
+    let bytes = window.iter().map(|(_, c, _)| batch_bytes(c)).sum::<usize>();
+    // At least four default blocks per group, so small writes stay in few blocks.
+    let per_group = bytes.div_ceil(rayon::current_num_threads()).max(4 << 20);
+    let mut groups: Vec<&[Batch]> = Vec::new();
+    let (mut first, mut acc) = (0, 0);
+    for (i, (_, columns, _)) in window.iter().enumerate() {
+        acc += batch_bytes(columns);
+        if acc >= per_group || i + 1 == window.len() {
+            groups.push(&window[first..=i]);
+            (first, acc) = (i + 1, 0);
+        }
+    }
+    let mut buffers = groups
+        .iter()
+        .map(|_| writer.new_headless_buffer())
+        .collect::<binseq::Result<Vec<_>>>()
+        .map_err(super::invalid)?;
+    let results: Vec<PyResult<bool>> = groups
+        .into_par_iter()
+        .zip(&mut buffers)
+        .map(|(group, buffer)| {
+            for (rows, columns, start) in group {
+                layout.push(columns, *rows, *start, |r| buffer.push(r))?;
+            }
+            Ok(true)
+        })
+        .collect();
+    for (result, mut buffer) in results.into_iter().zip(buffers) {
+        result?;
+        writer.ingest(&mut buffer).map_err(super::invalid)?;
+    }
+    window.clear();
+    Ok(())
+}
+
+fn batch_bytes(columns: &Columns) -> usize {
+    columns.values().map(|(o, d)| o.len() + d.len()).sum()
 }
 
 #[pyfunction]
@@ -143,13 +216,31 @@ pub fn write(
     }
     atomic_write(&path, overwrite, |file| {
         let mut writer = builder.build(file).map_err(super::invalid)?;
-        let mut start = 0;
+        // About four default (1 MiB) blocks per thread before encoding in parallel.
+        let target = rayon::current_num_threads() * (4 << 20);
+        let (mut window, mut bytes, mut start, mut sampled) = (Vec::new(), 0, 0, false);
         for batch in batches.try_iter()? {
             let (rows, columns): (usize, Columns) = batch?.extract()?;
-            py.detach(|| layout.push(&mut writer, &columns, rows, start))?;
+            bytes += batch_bytes(&columns);
+            window.push((rows, columns, start));
             start += rows;
+            if bytes >= target {
+                py.detach(|| {
+                    if !std::mem::replace(&mut sampled, true) {
+                        sample(&layout, &mut writer, &window)?;
+                    }
+                    flush_window(&layout, &mut writer, &mut window)
+                })?;
+                bytes = 0;
+            }
         }
-        py.detach(|| writer.finish()).map_err(super::invalid)
+        py.detach(|| {
+            if !sampled {
+                sample(&layout, &mut writer, &window)?;
+            }
+            flush_window(&layout, &mut writer, &mut window)?;
+            writer.finish().map_err(super::invalid)
+        })
     })
 }
 
