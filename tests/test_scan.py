@@ -33,20 +33,13 @@ def test_paired_fastq_roundtrip():
 
 def test_lazy_projection(monkeypatch):
     projected = []
-    native = binseq._Scan
+    native = binseq._FilteredScan
 
-    class Trace:
-        def __init__(self, path):
-            self.reader = native(path)
+    def trace(path, inputs, names, patterns):
+        projected.append(inputs)
+        return native(path, inputs, names, patterns)
 
-        def __getattr__(self, name):
-            return getattr(self.reader, name)
-
-        def project(self, names):
-            projected.append(names)
-            self.reader.project(names)
-
-    monkeypatch.setattr(binseq, "_Scan", Trace)
+    monkeypatch.setattr(binseq, "_FilteredScan", trace)
     q = binseq.scan_cbq(CBQ).select(pl.col("length_2").mean())
     assert projected == []
     assert q.collect().item() == 90

@@ -81,17 +81,17 @@ requires only sequence lengths. Selecting one mate's sequence decompresses the
 sequence attribute shared by all segments and its dependencies. Only the
 requested mate is exported.
 
-The streaming reader combines consecutive small blocks until it reaches
-8,192 records or 8 MiB of projected values at a block boundary. A pushed
-row limit can end a batch earlier. Rust releases the GIL
+Without a pushed row limit, the reader memory-maps an indexed file and
+decodes groups of blocks in parallel on all cores, keeping file order.
+Unindexed files, and scans with a pushed row limit, use a sequential
+reader that combines consecutive small blocks until it reaches 8,192
+records or 8 MiB of projected values at a block boundary. Rust releases the GIL
 while decoding and packing Arrow-compatible column buffers. Buffers are copied
 into Python bytes and passed through PyArrow, avoiding Python objects per read.
 Polars evaluates pushed filters on decoded batches. A pushed row limit can stop
 the scan early, which also skips validation of the remaining blocks and trailer.
 
-With a pushed sequence filter and no pushed row limit, the reader can
-memory-map an indexed file and decode groups of blocks in parallel. For
-single-literal fixed greps on sequence columns joined by AND, Rust can
+For single-literal fixed greps on sequence columns joined by AND, Rust can
 test each record before copying its sequence into Arrow. Polars applies
 the other AND terms, and filters without such greps, in file order. The reader then
 decodes the remaining projected attributes only for blocks with matches.
@@ -492,21 +492,24 @@ def _scan_file(path: str | Path) -> pl.LazyFrame:
     def source(with_columns, predicate, n_rows, batch_size):
         names = list(schema) if with_columns is None else with_columns
         selected = [(name, fields[name]) for name in names]
-        if predicate is not None and n_rows is None:
-            roots = set(predicate.meta.root_names())
+        if n_rows is None:
+            # Decode block ranges in parallel; a row limit stays sequential to stop early.
+            inputs, missing = names or ["record_id"], []
+            patterns, residual = [], predicate
+            roots = set() if predicate is None else set(predicate.meta.root_names())
             if any(name.startswith("sequence_") for name in roots):
                 inputs = ["record_id", *sorted(roots - {"record_id"})]
                 missing = [name for name in names if name not in inputs]
                 patterns, residual = _push_literals(predicate)
-                try:
-                    filtered = _FilteredScan(path, inputs, missing, patterns)
-                except OSError:
-                    pass  # The sequential reader also supports unindexed files.
-                else:
-                    yield from _filtered_frames(
-                        filtered, residual, fields, inputs, missing, names
-                    )
-                    return
+            try:
+                filtered = _FilteredScan(path, inputs, missing, patterns)
+            except OSError:
+                pass  # The sequential reader also supports unindexed files.
+            else:
+                yield from _filtered_frames(
+                    filtered, residual, fields, inputs, missing, names
+                )
+                return
 
         reader = _Scan(path)
         reader.project(names)
