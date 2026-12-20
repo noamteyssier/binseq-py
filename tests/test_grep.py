@@ -167,6 +167,7 @@ def test_literal_pushdown(monkeypatch, engine):
     monkeypatch.setattr(binseq, "_FilteredScan", trace)
     reads = scan_cbq(Path(__file__).resolve().parent / "data/subset.cbq")
     data = reads.collect()
+    plans.clear()  # Unlimited plain scans also decode in parallel, without literals.
     first = grep("sequence_1", "CCG", rc=True)
     second = grep(pl.col("sequence_2"), "TT")
     bounds = (pl.col("record_id") >= 1000) & (pl.col("record_id") < 20000)
