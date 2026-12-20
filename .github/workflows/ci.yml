@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: noamteyssier/binseq
-          ref: a688d9795a2dbe868b43ed0116eb8714510d2d57
+          ref: ce2d4e44e2327d1075212f552bb7900186ddd760
           path: binseq
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
