@@ -22,6 +22,6 @@ def test_readme(tmp_path, monkeypatch):
 
 def test_docstrings(monkeypatch):
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
-    for module in (binseq, binseq._expr, binseq._features, binseq._grep):
+    for module in (binseq, binseq._expr, binseq._features, binseq._grep, binseq._write):
         result = doctest.testmod(module, extraglobs=vars(binseq))
         assert result.attempted and not result.failed, module.__name__

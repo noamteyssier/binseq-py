@@ -77,6 +77,17 @@ def write(
     overwrite: bool,
     batches: Iterable[tuple[int, dict[str, tuple[bytes, bytes]]]],
 ) -> None: ...
+def encode_fastx(
+    inputs: list[_Path],
+    path: _Path,
+    segments: int,
+    headers: bool,
+    qualities: bool,
+    metadata: list[tuple[str, str]],
+    threads: int,
+    ordered: bool,
+    overwrite: bool,
+) -> None: ...
 def reverse_complement(offsets: bytes, data: bytes) -> bytes: ...
 
 class BaseComposition:
