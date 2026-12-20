@@ -199,6 +199,7 @@ impl Field {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write::write, module)?)?;
+    module.add_function(wrap_pyfunction!(write::encode_cbq, module)?)?;
     module.add_class::<features::FeatureScan>()?;
     module.add_class::<features::OrderedScan>()?;
     module.add_class::<filtered::FilteredScan>()?;

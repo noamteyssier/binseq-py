@@ -1,6 +1,6 @@
 """Type stubs for the PyO3 extension. Keep in sync with src/."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from os import PathLike
 from typing import Any
 
@@ -76,6 +76,17 @@ def write(
     metadata: list[tuple[str, str]],
     overwrite: bool,
     batches: Iterable[tuple[int, dict[str, tuple[bytes, bytes]]]],
+) -> None: ...
+def encode_cbq(
+    inputs: Sequence[Sequence[_Path]],
+    path: _Path,
+    segments: int,
+    headers: bool,
+    qualities: bool,
+    metadata: list[tuple[str, str]],
+    threads: int,
+    ordered: bool,
+    overwrite: bool,
 ) -> None: ...
 def reverse_complement(offsets: bytes, data: bytes) -> bytes: ...
 

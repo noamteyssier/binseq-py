@@ -1,12 +1,13 @@
 """Shared schema and Arrow conversion for CBQ writers."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
 
+from ._native import encode_cbq as _encode_cbq
 from ._native import write as _write
 
 
@@ -181,4 +182,93 @@ def _write_frames(frames, schema, path, metadata, overwrite):
         metadata_items(metadata, fields.segments),
         overwrite,
         _batches(frames, schema),
+    )
+
+
+def encode_cbq(
+    inputs: str | Path | Sequence[str | Path] | Sequence[Sequence[str | Path]],
+    path: str | Path,
+    *,
+    interleaved: int = 1,
+    headers: bool = True,
+    qualities: bool = True,
+    metadata: Mapping[str, str] | None = None,
+    threads: int = 0,
+    ordered: bool = True,
+    overwrite: bool = False,
+) -> None:
+    """Encode FASTA or FASTQ files into a local CBQ v2 file.
+
+    Pass one file per segment, such as R1 and R2, read in lockstep; they
+    must hold the same number of records. A single file with
+    `interleaved=2` holds R1 and R2 records alternately. To combine
+    several samples or lanes, pass a list of such groups, for example
+    `[(a_R1, a_R2), (b_R1, b_R2)]`: they are encoded one after another
+    into one file. Inputs may be plain or compressed (gzip, zstd and
+    others detected from content) and must be all FASTA or all FASTQ.
+    FASTA has no qualities, so none are stored.
+
+    Encoding runs in Rust without Polars, so it is faster than scanning
+    FASTQ into a DataFrame and calling `write_cbq`. The file is written
+    to a temporary sibling and renamed when complete.
+
+    Args:
+        inputs: One FASTX file, one per segment in order, or a list of
+            such groups, all the same size.
+        path: Destination CBQ file.
+        interleaved: Records per sample in each single-file group.
+        headers: Store record headers.
+        qualities: Store FASTQ quality scores.
+        metadata: String key-value pairs to store, as in `write_cbq`.
+        threads: Encoding threads; 0 uses all available cores.
+        ordered: Keep input order, so `record_id` follows the FASTX
+            files. Unordered output is faster and not reproducible.
+        overwrite: Replace an existing file.
+
+    Raises:
+        FileExistsError: `path` exists and `overwrite` is false.
+        ValueError: The inputs or options are invalid.
+        TypeError: `inputs` mixes paths and groups of paths.
+        OSError: An input cannot be read or parsed, files of one group
+            differ in record count, or FASTA and FASTQ are mixed.
+
+    Example:
+        >>> import tempfile
+        >>> out = Path(tempfile.mkdtemp()) / "subset.cbq"
+        >>> pair = ["tests/data/subset_R1.fastq.gz", "tests/data/subset_R2.fastq.gz"]
+        >>> encode_cbq(pair, out, metadata={"segments": "R1,R2"})
+        >>> inspect_cbq(out).num_records
+        24893
+        >>> encode_cbq([pair, pair], out, overwrite=True)
+        >>> inspect_cbq(out).num_records
+        49786
+    """
+    items = [inputs] if isinstance(inputs, (str, Path)) else list(inputs)
+    files = [Path(i) for i in items if isinstance(i, (str, Path))]
+    nested = [[Path(p) for p in i] for i in items if not isinstance(i, (str, Path))]
+    if files and nested:
+        raise TypeError("inputs mixes paths and groups of paths")
+    groups = nested or [files]
+    if not groups[0]:
+        raise ValueError("encode_cbq needs at least one input")
+    width = len(groups[0])
+    if any(len(group) != width for group in groups):
+        raise ValueError("every input group needs the same number of files")
+    if interleaved != 1 and width != 1:
+        raise ValueError("interleaved needs one file per group")
+    segments = interleaved * width
+    if not 1 <= segments <= 255:
+        raise ValueError("expected 1–255 segments")
+    if threads < 0:
+        raise ValueError("threads must be non-negative")
+    _encode_cbq(
+        groups,
+        Path(path).absolute(),
+        segments,
+        headers,
+        qualities,
+        metadata_items(metadata, segments),
+        threads,
+        ordered,
+        overwrite,
     )

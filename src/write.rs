@@ -1,4 +1,9 @@
-use std::{collections::HashMap, fs::File, io::Write, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use binseq::{
     BinseqWriter, BinseqWriterBuilder, SequencingRecord, SequencingSegment, Tags, write::Format,
@@ -128,13 +133,6 @@ pub fn write(
     if layout.segments == 0 {
         return Err(PyValueError::new_err("expected at least one segment"));
     }
-    if !overwrite && path.try_exists()? {
-        return Err(PyFileExistsError::new_err(path));
-    }
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = dir.unwrap_or_else(|| std::path::Path::new("."));
-    // File::create_new uses mode 0666 & !umask; NamedTempFile::new_in would force 0600.
-    let mut temp = tempfile::Builder::new().make_in(dir, |p| File::create_new(p))?;
     let mut builder = BinseqWriterBuilder::new(Format::Cbq)
         .segments(layout.segments)
         .headers(layout.headers)
@@ -143,20 +141,71 @@ pub fn write(
     for (key, value) in metadata {
         builder = builder.metadata(key, value);
     }
-    let mut writer = builder.build(temp.as_file_mut()).map_err(super::invalid)?;
-    let mut start = 0;
-    for batch in batches.try_iter()? {
-        let (rows, columns): (usize, Columns) = batch?.extract()?;
-        py.detach(|| layout.push(&mut writer, &columns, rows, start))?;
-        start += rows;
+    atomic_write(&path, overwrite, |file| {
+        let mut writer = builder.build(file).map_err(super::invalid)?;
+        let mut start = 0;
+        for batch in batches.try_iter()? {
+            let (rows, columns): (usize, Columns) = batch?.extract()?;
+            py.detach(|| layout.push(&mut writer, &columns, rows, start))?;
+            start += rows;
+        }
+        py.detach(|| writer.finish()).map_err(super::invalid)
+    })
+}
+
+/// Encodes groups of FASTA/FASTQ files (plain or compressed) to CBQ, one group
+/// after another: each group holds one file per segment, or one file holding
+/// `segments` interleaved records per sample.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cbq(
+    py: Python<'_>,
+    inputs: Vec<Vec<PathBuf>>,
+    path: PathBuf,
+    segments: u8,
+    headers: bool,
+    qualities: bool,
+    metadata: Vec<(String, String)>,
+    threads: usize,
+    ordered: bool,
+    overwrite: bool,
+) -> PyResult<()> {
+    let mut builder = BinseqWriterBuilder::new(Format::Cbq)
+        .segments(segments)
+        .headers(headers)
+        .quality(qualities);
+    for (key, value) in metadata {
+        builder = builder.metadata(key, value);
     }
-    py.detach(|| writer.finish()).map_err(super::invalid)?;
-    drop(writer);
+    atomic_write(&path, overwrite, |file| {
+        let encoder = builder
+            .encode_fastx(file)
+            .input_groups(&inputs)
+            .threads(threads)
+            .ordered(ordered);
+        py.detach(|| encoder.run()).map_err(super::invalid)
+    })
+}
+
+/// Writes to a temporary sibling of `path`, then renames it into place.
+fn atomic_write(
+    path: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut File) -> PyResult<()>,
+) -> PyResult<()> {
+    if !overwrite && path.try_exists()? {
+        return Err(PyFileExistsError::new_err(path.to_path_buf()));
+    }
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = dir.unwrap_or_else(|| Path::new("."));
+    // File::create_new uses mode 0666 & !umask; NamedTempFile::new_in would force 0600.
+    let mut temp = tempfile::Builder::new().make_in(dir, |p| File::create_new(p))?;
+    write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     if overwrite {
-        temp.persist(&path)
+        temp.persist(path)
     } else {
-        temp.persist_noclobber(&path)
+        temp.persist_noclobber(path)
     }
     .map_err(|e| e.error)?;
     #[cfg(unix)]
