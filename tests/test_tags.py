@@ -3,7 +3,7 @@ import struct
 
 import polars as pl
 import pytest
-from polars.testing import assert_frame_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 
 import binseq as bq
 from test_write import DATA
@@ -128,12 +128,22 @@ def test_integer_limits(tmp_path, value, stored):
     assert bq.read_cbq(path)["tag_NM"].to_list() == [value]
 
 
+def test_nonfinite_floats(tmp_path):
+    values = [float("inf"), float("-inf"), float("nan"), None, 3.4e38]
+    frame = pl.DataFrame({"sequence_1": ["A"] * 5, "tag_rq": values})
+    bq.write_cbq(frame, tmp_path / "out.cbq")
+    expected = frame["tag_rq"].cast(pl.Float32)
+    assert_series_equal(bq.read_cbq(tmp_path / "out.cbq")["tag_rq"], expected)
+
+
 @pytest.mark.parametrize(
     ("column", "match"),
     [
         (pl.Series("tag_NM", [1, None, 2**32]), "row 2.*NM value 4294967296.*BAM"),
         (pl.Series("tag_NM", [1, None, -(2**31) - 1]), "row 2.*BAM integer"),
         (pl.Series("tag_NM", [1, None, 2**64 - 1], pl.UInt64), "row 2.*NM.*BAM"),
+        (pl.Series("tag_rq", [1.0, None, 1e300]), "row 2.*rq value 1e.?300.*BAM float"),
+        (pl.Series("tag_rq", [1.0, None, -1e39]), "row 2.*BAM float"),
         (pl.Series("tag_CB", ["A", None, "A\0"]), "tags at row 2: CB contains NUL"),
         (pl.Series("tags_other", [b"", b"", b"bad"]), "tags at row 2"),
         (pl.Series("tags_other", [b"", b"", None]), "tags_other.*null at row 2"),
@@ -186,8 +196,11 @@ def test_edit_tags(tmp_path):
     assert write(add) == [b"CBZA\0NMC\x01UBZT\0BCZG\0", b"XAAqCBZC\0BCZG\0"]
     replace = reads.with_columns(tag_CB=pl.col("tag_CB").str.to_lowercase())
     assert write(replace) == [b"CBZa\0NMC\x01UBZT\0", b"XAAqCBZc\0"]
-    null = reads.with_columns(tag_CB=pl.lit(None, pl.String))
-    assert write(null) == [b"NMC\x01UBZT\0", b"XAAq"]
+    for none in (None, pl.lit(None, pl.String)):
+        null = reads.with_columns(tag_CB=none)
+        assert write(null) == [b"NMC\x01UBZT\0", b"XAAq"]
+        null = bq.scan_cbq(source, tags={}).with_columns(tag_CB=none)
+        assert write(null) == [b"NMC\x01UBZT\0", b"XAAq"]
     assert write(reads.drop("tag_CB", "tag_UB")) == [b"NMC\x01", b"XAAq"]
     # A tag column wins over the same key in either raw column, also when null.
     base = bq.scan_cbq(source, tags={}).with_columns(tag_CB=pl.Series(["G", None]))

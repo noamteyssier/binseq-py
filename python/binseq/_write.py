@@ -26,7 +26,8 @@ class Layout:
 
 
 def _tag_kind(name: str, dtype: pl.DataType) -> str:
-    if dtype == pl.String:
+    # A Null column, such as pl.lit(None), has no values to type.
+    if dtype in (pl.String, pl.Null):
         return "str"
     if dtype.is_integer():
         return "i64"
@@ -110,16 +111,21 @@ def metadata_items(metadata: Mapping[str, str] | None, segments: int):
 
 
 def _tag_values(column: pl.Series, start: int) -> pl.Series:
+    if column.dtype == pl.Null:
+        return column.cast(pl.String)
     if column.dtype.is_float():
-        return column.cast(pl.Float32)
-    if not column.dtype.is_integer():
+        values, kind = column.cast(pl.Float32), "float"
+        lost = values.is_infinite() & column.is_finite()
+    elif column.dtype.is_integer():
+        values, kind = column.cast(pl.Int64, strict=False), "integer"
+        lost = values.is_null() & column.is_not_null()
+    else:
         return column
-    values = column.cast(pl.Int64, strict=False)
-    if values.null_count() != column.null_count():
-        row = (values.is_null() & column.is_not_null()).arg_max() or 0
+    if lost.any():
+        row = lost.fill_null(False).arg_max() or 0
         raise ValueError(
             f"tags at row {start + row}: {column.name[4:]} value {column[row]} "
-            "does not fit a BAM integer"
+            f"does not fit a BAM {kind}"
         )
     return values
 
@@ -177,9 +183,10 @@ def write_cbq(
 
     SAM/BAM tags come from `tag_XX` columns, where `XX` is the tag key:
     String is stored as `Z`, integers as the smallest BAM integer type that
-    holds the value, and Float32 or Float64 as `f`. A null leaves the tag
-    out of that record; no other column may contain nulls. An optional
-    Binary `tags_other` or `tags` column holds further tags as raw bytes.
+    holds the value, and Float32 or Float64 as `f`. Values too large for
+    these types are rejected. A null leaves the tag out of that record; no
+    other column may contain nulls. An optional Binary `tags_other` or
+    `tags` column holds further tags as raw bytes.
     A `tag_XX` column replaces that tag in the raw bytes, also when null.
 
     Sequences must be ASCII. Case is preserved, including lowercase

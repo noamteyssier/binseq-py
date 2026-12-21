@@ -291,7 +291,8 @@ outside the output segment range are rejected.
 
 Name a column `tag_XX` to write tag `XX`. String columns are stored as `Z`,
 integers as the smallest BAM integer type that holds the value, and Float32 or
-Float64 as `f`. A null leaves the tag out of that record.
+Float64 as `f`. Values too large for these types are rejected. A null leaves the
+tag out of that record, so `with_columns(tag_NM=None)` removes a tag.
 
 ```python
 edited = tagged.with_columns(tag_BC=pl.col("tag_CB"), tag_NM=pl.lit(3)).drop("tag_CB")

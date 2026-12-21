@@ -33,7 +33,6 @@ def test_layout(n):
         ({"tag_XB": pl.Boolean}, "tag_XB.*Boolean"),
         ({"tag_XB": pl.List(pl.Int64)}, "tag_XB.*List"),
         ({"tag_XB": pl.Binary}, "tag_XB.*Binary"),
-        ({"tag_XB": pl.Null}, "tag_XB.*Null"),
         ({"sequence_1": pl.Binary}, "String"),
     ],
 )
