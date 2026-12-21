@@ -66,6 +66,11 @@ class Matcher:
         self, columns: list[tuple[bytes, bytes]], rows: int, any: bool
     ) -> bytes: ...
 
+def build_tags(
+    rows: int,
+    base: tuple[bytes, bytes] | None,
+    fields: list[tuple[str, int, bytes, bytes, bytes]],
+) -> tuple[bytes, bytes]: ...
 def inspect(path: _Path) -> dict[str, Any]: ...
 def fetch(
     path: _Path, ids: list[int], names: list[str] | None
