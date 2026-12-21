@@ -48,7 +48,7 @@ def test_interleaved_and_options(tmp_path):
         "record_id",
         "length_1",
         "sequence_1",
-        "tags",
+        "tags_other",
     ]
 
 

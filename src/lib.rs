@@ -2,25 +2,26 @@ mod features;
 mod fetch;
 mod filtered;
 mod grep;
+mod tags;
 mod threads;
 mod write;
 use std::{fs::File, path::PathBuf};
 
 use binseq::{
-    BinseqRecord,
+    BinseqRecord, TagValue,
     cbq::{Attribute, AttributeSet, FileHeader, Reader},
 };
 use pyo3::{
     exceptions::{PyOSError, PyValueError},
     prelude::*,
-    pybacked::PyBackedBytes,
 };
+use tags::{TagKind, TagSpec};
 
 fn invalid(err: binseq::Error) -> PyErr {
     PyOSError::new_err(err.to_string())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Field {
     RecordId,
     Flag,
@@ -28,61 +29,69 @@ enum Field {
     Sequence(usize),
     Quality(usize),
     Header(usize),
+    /// All tags as stored.
     Tags,
+    Tag([u8; 2], TagKind),
+    /// The stored tags without a `Tag` column, which are the keys listed here.
+    TagsOther(Vec<[u8; 2]>),
 }
 
 impl Field {
-    fn attribute(self) -> Attribute {
+    fn attribute(&self) -> Attribute {
         match self {
             Self::RecordId | Self::Length(_) => Attribute::SeqLen,
             Self::Flag => Attribute::Flags,
             Self::Sequence(_) => Attribute::Seq,
             Self::Quality(_) => Attribute::Quality,
             Self::Header(_) => Attribute::Headers,
-            Self::Tags => Attribute::Tags,
+            Self::Tags | Self::Tag(..) | Self::TagsOther(_) => Attribute::Tags,
         }
     }
 
-    fn dtype(self) -> &'static str {
+    fn dtype(&self) -> &'static str {
         match self {
             Self::RecordId | Self::Flag => "u64",
             Self::Length(_) => "u32",
             Self::Sequence(_) => "str",
-            Self::Quality(_) | Self::Header(_) | Self::Tags => "binary",
+            Self::Quality(_) | Self::Header(_) | Self::Tags | Self::TagsOther(_) => "binary",
+            Self::Tag(_, kind) => kind.dtype(),
         }
     }
 }
 
-// Arrow large binary offsets (absent for fixed-width columns) and values.
-type Buffers = (Option<Vec<u8>>, Vec<u8>);
+// Arrow validity bitmap (only for tag columns), large binary offsets (absent for
+// fixed-width columns) and values.
+type Buffers = (Option<Vec<u8>>, Option<Vec<u8>>, Vec<u8>);
 
 #[pyclass]
 struct Scan {
     reader: Reader<File>,
+    columns: Vec<(String, Field)>,
     fields: Vec<Field>,
 }
 
 #[pymethods]
 impl Scan {
     #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
+    #[pyo3(signature = (path, tags=None))]
+    fn new(path: PathBuf, tags: Option<Vec<TagSpec>>) -> PyResult<Self> {
         let reader = Reader::new(File::open(path)?).map_err(invalid)?;
         Ok(Self {
+            columns: columns(reader.header(), tags)?,
             reader,
             fields: Vec::new(),
         })
     }
 
     fn schema(&self) -> Vec<(String, &'static str)> {
-        columns(self.reader.header())
-            .into_iter()
-            .map(|(name, field)| (name, field.dtype()))
+        self.columns
+            .iter()
+            .map(|(name, field)| (name.clone(), field.dtype()))
             .collect()
     }
 
     fn project(&mut self, names: Vec<String>) -> PyResult<()> {
-        let columns = columns(self.reader.header());
-        let (fields, attrs) = projection(&columns, &names)?;
+        let (fields, attrs) = projection(&self.columns, &names)?;
         self.fields = fields;
         self.reader.set_decode(attrs);
         Ok(())
@@ -105,13 +114,13 @@ impl Scan {
                     break;
                 };
                 let n = (limit - rows).min(block.num_records());
-                for (&field, buffer) in self.fields.iter().zip(&mut buffers) {
+                for (field, buffer) in self.fields.iter().zip(&mut buffers) {
                     for record in block.records().take(n) {
                         field.append(&record, buffer)?;
                     }
                 }
                 rows += n;
-                let bytes: usize = buffers.iter().map(|(_, data)| data.len()).sum();
+                let bytes: usize = buffers.iter().map(|(_, _, data)| data.len()).sum();
                 if bytes >= 8 << 20 {
                     break;
                 }
@@ -121,7 +130,9 @@ impl Scan {
     }
 }
 
-fn columns(h: &FileHeader) -> Vec<(String, Field)> {
+/// Every column of a file. `tags` lists the typed tag columns in order; `None` keeps
+/// all tags in one raw column.
+fn columns(h: &FileHeader, tags: Option<Vec<TagSpec>>) -> PyResult<Vec<(String, Field)>> {
     use Field::*;
 
     let mut cols = vec![("record_id".into(), RecordId)];
@@ -139,8 +150,18 @@ fn columns(h: &FileHeader) -> Vec<(String, Field)> {
             add("header", Header(i));
         }
     }
-    cols.push(("tags".into(), Tags));
-    cols
+    let Some(tags) = tags else {
+        cols.push(("tags".into(), Tags));
+        return Ok(cols);
+    };
+    let mut keys = Vec::with_capacity(tags.len());
+    for (name, kind) in &tags {
+        let (key, kind) = tags::parse(name, kind)?;
+        cols.push((format!("tag_{name}"), Tag(key, kind)));
+        keys.push(key);
+    }
+    cols.push(("tags_other".into(), TagsOther(keys)));
+    Ok(cols)
 }
 
 fn projection(
@@ -153,7 +174,7 @@ fn projection(
             columns
                 .iter()
                 .find(|(key, _)| key == name)
-                .map(|(_, field)| *field)
+                .map(|(_, field)| field.clone())
                 .ok_or_else(|| PyValueError::new_err(format!("Unknown CBQ column {name}")))
         })
         .collect::<PyResult<_>>()?;
@@ -164,31 +185,71 @@ fn projection(
 fn allocate(fields: &[Field], n: usize) -> Vec<Buffers> {
     fields
         .iter()
-        .map(|field| match field {
-            Field::RecordId | Field::Flag => (None, Vec::with_capacity(n * 8)),
-            Field::Length(_) => (None, Vec::with_capacity(n * 4)),
-            _ => {
-                let mut offsets = Vec::with_capacity((n + 1) * 8);
-                offsets.extend_from_slice(&0i64.to_ne_bytes());
-                (Some(offsets), Vec::new())
+        .map(|field| {
+            let valid = matches!(field, Field::Tag(..)).then(Vec::new);
+            match field.dtype() {
+                "u64" | "i64" => (valid, None, Vec::with_capacity(n * 8)),
+                "u32" | "f32" => (valid, None, Vec::with_capacity(n * 4)),
+                _ => {
+                    let mut offsets = Vec::with_capacity((n + 1) * 8);
+                    offsets.extend_from_slice(&0i64.to_ne_bytes());
+                    (valid, Some(offsets), Vec::new())
+                }
             }
         })
         .collect()
 }
 
 impl Field {
-    fn append(self, record: &impl BinseqRecord, (offsets, data): &mut Buffers) -> PyResult<()> {
+    fn append(
+        &self,
+        record: &impl BinseqRecord,
+        (valid, offsets, data): &mut Buffers,
+    ) -> PyResult<()> {
         let bytes = match self {
             Self::RecordId => &record.index().to_ne_bytes()[..],
-            Self::Length(i) => &(record.seg_len(i) as u32).to_ne_bytes(),
+            Self::Length(i) => &(record.seg_len(*i) as u32).to_ne_bytes(),
             Self::Flag => &record
                 .flag()
                 .ok_or_else(|| PyValueError::new_err("Missing CBQ flag"))?
                 .to_ne_bytes(),
-            Self::Sequence(i) => record.seg_seq(i),
-            Self::Quality(i) => record.seg_qual(i),
-            Self::Header(i) => record.seg_header(i),
+            Self::Sequence(i) => record.seg_seq(*i),
+            Self::Quality(i) => record.seg_qual(*i),
+            Self::Header(i) => record.seg_header(*i),
             Self::Tags => record.tags().as_bytes(),
+            Self::TagsOther(keys) => {
+                for (tag, entry) in tags::entries(record.tags()) {
+                    if !keys.contains(&tag.key) {
+                        data.extend_from_slice(entry);
+                    }
+                }
+                &[]
+            }
+            Self::Tag(key, kind) => {
+                let value = record.tags().get(key);
+                if let Some(bits) = valid {
+                    let row = match offsets {
+                        Some(starts) => starts.len() / 8 - 1,
+                        None => data.len() / kind.width(),
+                    };
+                    features::push_bit(bits, row, value.is_some());
+                }
+                match value {
+                    None => &[0; 8][..kind.width()],
+                    Some(value) => match (kind, value) {
+                        (TagKind::Z | TagKind::Text, TagValue::String(s))
+                        | (TagKind::Text, TagValue::Hex(s))
+                            if std::str::from_utf8(s).is_ok() =>
+                        {
+                            s
+                        }
+                        (TagKind::Text, TagValue::Char(c)) => &[c],
+                        (TagKind::Int, TagValue::Int(v)) => &v.to_ne_bytes(),
+                        (TagKind::Float, TagValue::Float(v)) => &v.to_ne_bytes(),
+                        _ => return Err(tags::mismatch(key, record.index())),
+                    },
+                }
+            }
         };
         data.extend_from_slice(bytes);
         if let Some(starts) = offsets {
@@ -210,7 +271,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(reverse_complement, module)?)?;
-    module.add_function(wrap_pyfunction!(build_tags, module)?)?;
+    module.add_function(wrap_pyfunction!(tags::infer_tags, module)?)?;
     module.add_class::<BaseComposition>()?;
     module.add_function(wrap_pyfunction!(fetch::fetch, module)?)?;
     module.add_class::<Scan>()
@@ -241,95 +302,6 @@ fn reverse_complement(py: Python<'_>, offsets: &[u8], data: &[u8]) -> PyResult<V
             start = end;
         }
         Ok(out)
-    })
-}
-
-type TagField = (String, u8, PyBackedBytes, PyBackedBytes, PyBackedBytes);
-
-/// Build SAM/BAM aux bytes per row, appended to `base` (offsets, data) when given.
-/// Each field is (key, kind, validity bytes, offsets, values): kind `Z` reads
-/// large string offsets, `i` reads i64 values and `f` reads f32 values. Rows whose
-/// validity byte is 0 skip that tag. Returns large binary (offsets, data).
-#[pyfunction]
-#[pyo3(signature = (rows, base, fields))]
-fn build_tags(
-    py: Python<'_>,
-    rows: usize,
-    base: Option<(PyBackedBytes, PyBackedBytes)>,
-    fields: Vec<TagField>,
-) -> PyResult<(Vec<u8>, Vec<u8>)> {
-    let fields = fields
-        .iter()
-        .map(|(key, kind, valid, offsets, values)| {
-            let key: [u8; 2] = key
-                .as_bytes()
-                .try_into()
-                .map_err(|_| PyValueError::new_err(format!("invalid tag key {key:?}")))?;
-            let width = match kind {
-                b'Z' => 0,
-                b'i' => 8,
-                b'f' => 4,
-                _ => return Err(PyValueError::new_err("unknown tag kind")),
-            };
-            if valid.len() < rows || values.len() < rows * width {
-                return Err(PyValueError::new_err("invalid tag buffer size"));
-            }
-            Ok((key, *kind, &valid[..], &offsets[..], &values[..]))
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let err = |row: usize, msg: String| PyValueError::new_err(format!("tags at row {row}: {msg}"));
-    py.detach(|| {
-        let mut offsets = Vec::with_capacity((rows + 1) * 8);
-        offsets.extend_from_slice(&0u64.to_ne_bytes());
-        let mut data = Vec::new();
-        let mut buf = binseq::TagBuf::new();
-        for row in 0..rows {
-            let old = match &base {
-                Some((o, d)) => binseq::Tags::parse(grep::sequence(o, d, row)?)
-                    .map_err(|e| err(row, e.to_string()))?,
-                None => binseq::Tags::EMPTY,
-            };
-            buf.clear();
-            for &(key, kind, valid, offs, values) in &fields {
-                if valid[row] == 0 {
-                    continue;
-                }
-                let name = String::from_utf8_lossy(&key);
-                // ponytail: no replace; dropping an entry needs raw entry bounds from binseq
-                if old.get(&key).is_some() {
-                    return Err(err(row, format!("{name} is already set")));
-                }
-                match kind {
-                    b'Z' => {
-                        let s = grep::sequence(offs, values, row)?;
-                        if s.contains(&0) {
-                            return Err(err(row, format!("{name} contains NUL")));
-                        }
-                        buf.push_str(&key, s);
-                    }
-                    b'i' => {
-                        let v =
-                            i64::from_ne_bytes(values[row * 8..row * 8 + 8].try_into().unwrap());
-                        if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&v) {
-                            return Err(err(
-                                row,
-                                format!("{name} value {v} does not fit a BAM integer"),
-                            ));
-                        }
-                        buf.push_int(&key, v);
-                    }
-                    _ => {
-                        let v =
-                            f32::from_ne_bytes(values[row * 4..row * 4 + 4].try_into().unwrap());
-                        buf.push_float(&key, v);
-                    }
-                }
-            }
-            data.extend_from_slice(old.as_bytes());
-            data.extend_from_slice(buf.as_bytes());
-            offsets.extend_from_slice(&(data.len() as u64).to_ne_bytes());
-        }
-        Ok((offsets, data))
     })
 }
 

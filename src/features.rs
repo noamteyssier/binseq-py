@@ -11,7 +11,7 @@ use binseq::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::{Buffers, invalid};
+use crate::invalid;
 
 // Marks invalid UTF-8 inside the io::Error that binseq's parallel reader
 // propagates, so both scan paths can raise ValueError rather than OSError.
@@ -220,7 +220,7 @@ impl Plan {
     }
 }
 
-fn push_bit(bits: &mut Vec<u8>, row: usize, value: bool) {
+pub(crate) fn push_bit(bits: &mut Vec<u8>, row: usize, value: bool) {
     if row.is_multiple_of(8) {
         bits.push(0);
     }
@@ -246,6 +246,8 @@ impl Batch {
     }
 }
 
+// Validity (absent when no row is null) and values.
+type Buffers = (Option<Vec<u8>>, Vec<u8>);
 type Output = (usize, Vec<u8>, Vec<Buffers>);
 
 #[pyclass]

@@ -7,15 +7,17 @@ from typing import Any
 from ._write import Layout
 
 _Path = str | PathLike[str]
-# (offsets or validity, data)
-_Buffers = tuple[bytes | None, bytes]
+# (validity, offsets, data)
+_Buffers = tuple[bytes | None, bytes | None, bytes]
+# (key, kind)
+_Tags = list[tuple[str, str]]
 # (segment, offset, length, literal)
 _Spec = tuple[int, int, int | None, str | None]
 # (rows, record_ids, columns)
-_Output = tuple[int, bytes, list[_Buffers]]
+_Output = tuple[int, bytes, list[tuple[bytes | None, bytes]]]
 
 class Scan:
-    def __init__(self, path: _Path) -> None: ...
+    def __init__(self, path: _Path, tags: _Tags | None = None) -> None: ...
     def schema(self) -> list[tuple[str, str]]: ...
     def project(self, names: list[str]) -> None: ...
     def next_batch(
@@ -29,6 +31,7 @@ class FilteredScan:
         inputs: list[str],
         names: list[str],
         patterns: list[tuple[str, str]],
+        tags: _Tags | None,
     ) -> None: ...
     def next_batches(self) -> list[tuple[int, list[_Buffers]]]: ...
     def gather(self, ids: list[int]) -> list[_Buffers]: ...
@@ -66,21 +69,17 @@ class Matcher:
         self, columns: list[tuple[bytes, bytes]], rows: int, any: bool
     ) -> bytes: ...
 
-def build_tags(
-    rows: int,
-    base: tuple[bytes, bytes] | None,
-    fields: list[tuple[str, int, bytes, bytes, bytes]],
-) -> tuple[bytes, bytes]: ...
+def infer_tags(paths: Sequence[_Path], limit: int | None) -> _Tags: ...
 def inspect(path: _Path) -> dict[str, Any]: ...
 def fetch(
-    path: _Path, ids: list[int], names: list[str] | None
+    path: _Path, ids: list[int], names: list[str] | None, tags: _Tags | None
 ) -> tuple[list[tuple[str, str]], list[_Buffers], int, list[int] | None]: ...
 def write(
     path: _Path,
     layout: Layout,
     metadata: list[tuple[str, str]],
     overwrite: bool,
-    batches: Iterable[tuple[int, dict[str, tuple[bytes, bytes]]]],
+    batches: Iterable[tuple[int, dict[str, tuple[bytes | None, bytes, bytes]]]],
 ) -> None: ...
 def encode_cbq(
     inputs: Sequence[Sequence[_Path]],

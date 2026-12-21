@@ -6,7 +6,8 @@ use std::{
 };
 
 use binseq::{
-    BinseqWriter, BinseqWriterBuilder, SequencingRecord, SequencingSegment, Tags, write::Format,
+    BinseqWriter, BinseqWriterBuilder, SequencingRecord, SequencingSegment, TagBuf, Tags,
+    write::Format,
 };
 use pyo3::{
     exceptions::{PyFileExistsError, PyValueError},
@@ -15,6 +16,8 @@ use pyo3::{
 };
 use rayon::prelude::*;
 
+use super::tags::{self, TagKind, TagSpec};
+
 #[derive(FromPyObject)]
 pub struct Layout {
     segments: u8,
@@ -22,11 +25,15 @@ pub struct Layout {
     qualities: bool,
     flags: bool,
     tags: bool,
+    tag_fields: Vec<TagSpec>,
 }
 
-type Columns = HashMap<String, (PyBackedBytes, PyBackedBytes)>;
+// Arrow validity bitmap (absent without nulls), large binary offsets (empty for
+// fixed-width columns) and values.
+type Columns = HashMap<String, (Option<PyBackedBytes>, PyBackedBytes, PyBackedBytes)>;
 
 struct Column<'a> {
+    valid: Option<&'a [u8]>,
     offsets: &'a [u8],
     data: &'a [u8],
 }
@@ -36,6 +43,11 @@ fn word(bytes: &[u8], i: usize) -> u64 {
 }
 
 impl Column<'_> {
+    fn is_null(&self, i: usize) -> bool {
+        self.valid
+            .is_some_and(|bits| bits[i / 8] >> (i % 8) & 1 == 0)
+    }
+
     fn get(&self, i: usize) -> PyResult<&[u8]> {
         self.data
             .get(word(self.offsets, i) as usize..word(self.offsets, i + 1) as usize)
@@ -53,37 +65,51 @@ impl Layout {
         start: usize,
         mut emit: impl FnMut(SequencingRecord) -> binseq::Result<bool>,
     ) -> PyResult<bool> {
-        let column = |name: &str| {
-            let (offsets, data) = columns
+        // `width` is the bytes per value, or 0 for large binary columns.
+        let column = |name: &str, width: usize| {
+            let (valid, offsets, data) = columns
                 .get(name)
                 .ok_or_else(|| PyValueError::new_err(format!("missing {name}")))?;
-            let words = if name == "flag" {
-                data.len() / 8
-            } else {
-                (offsets.len() / 8).saturating_sub(1)
+            let words = match width {
+                0 => (offsets.len() / 8).saturating_sub(1),
+                _ => data.len() / width,
             };
-            if words != rows {
+            let valid = valid.as_deref();
+            if words != rows || valid.is_some_and(|bits| bits.len() * 8 < rows) {
                 return Err(PyValueError::new_err(format!(
                     "invalid buffer size for {name}"
                 )));
             }
-            Ok(Column { offsets, data })
+            Ok(Column {
+                valid,
+                offsets,
+                data,
+            })
         };
         let fields = (1..=self.segments)
             .map(|i| {
                 Ok((
-                    column(&format!("sequence_{i}"))?,
+                    column(&format!("sequence_{i}"), 0)?,
                     self.headers
-                        .then(|| column(&format!("header_{i}")))
+                        .then(|| column(&format!("header_{i}"), 0))
                         .transpose()?,
                     self.qualities
-                        .then(|| column(&format!("quality_{i}")))
+                        .then(|| column(&format!("quality_{i}"), 0))
                         .transpose()?,
                 ))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let flags = self.flags.then(|| column("flag")).transpose()?;
-        let tags = self.tags.then(|| column("tags")).transpose()?;
+        let flags = self.flags.then(|| column("flag", 8)).transpose()?;
+        let tags = self.tags.then(|| column("tags", 0)).transpose()?;
+        let typed = self
+            .tag_fields
+            .iter()
+            .map(|(name, kind)| {
+                let (key, kind) = tags::parse(name, kind)?;
+                Ok((key, kind, column(&format!("tag_{name}"), kind.width())?))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let (mut merged, mut values) = (Vec::new(), TagBuf::new());
         let mut segments = Vec::with_capacity(fields.len());
         for i in 0..rows {
             let row = start + i;
@@ -112,11 +138,28 @@ impl Layout {
                 &segments,
                 flags.as_ref().map(|flag| word(flag.data, i)),
             );
-            if let Some(tags) = &tags {
-                let bytes = tags.get(i)?;
-                Tags::parse(bytes)
-                    .map_err(|err| PyValueError::new_err(format!("tags at row {row}: {err}")))?;
-                record = record.tags(bytes);
+            let bad = |msg: String| PyValueError::new_err(format!("tags at row {row}: {msg}"));
+            let base = match &tags {
+                Some(tags) => Tags::parse(tags.get(i)?).map_err(|err| bad(err.to_string()))?,
+                None => Tags::EMPTY,
+            };
+            if typed.is_empty() {
+                record = record.tags(base.as_bytes());
+            } else {
+                merged.clear();
+                for (tag, entry) in tags::entries(base) {
+                    if !typed.iter().any(|(key, ..)| *key == tag.key) {
+                        merged.extend_from_slice(entry);
+                    }
+                }
+                values.clear();
+                for (key, kind, column) in &typed {
+                    if !column.is_null(i) {
+                        push_tag(&mut values, key, *kind, column, i).map_err(bad)?;
+                    }
+                }
+                merged.extend_from_slice(values.as_bytes());
+                record = record.tags(&merged);
             }
             if !emit(record).map_err(super::invalid)? {
                 return Ok(false);
@@ -124,6 +167,38 @@ impl Layout {
         }
         Ok(true)
     }
+}
+
+/// Appends row `i` of a tag column, or says why its value cannot be stored.
+fn push_tag(
+    buf: &mut TagBuf,
+    key: &[u8; 2],
+    kind: TagKind,
+    column: &Column,
+    i: usize,
+) -> Result<(), String> {
+    let name = String::from_utf8_lossy(key);
+    match kind {
+        TagKind::Int => {
+            let v = word(column.data, i).cast_signed();
+            if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&v) {
+                return Err(format!("{name} value {v} does not fit a BAM integer"));
+            }
+            buf.push_int(key, v);
+        }
+        TagKind::Float => {
+            let v = column.data[i * 4..i * 4 + 4].try_into().unwrap();
+            buf.push_float(key, f32::from_ne_bytes(v));
+        }
+        TagKind::Z | TagKind::Text => {
+            let s = column.get(i).map_err(|err| err.to_string())?;
+            if s.contains(&0) {
+                return Err(format!("{name} contains NUL"));
+            }
+            buf.push_str(key, s);
+        }
+    }
+    Ok(())
 }
 
 /// One Python batch: row count, buffers and the index of its first row.
@@ -191,7 +266,7 @@ fn flush_window<W: Write>(
 }
 
 fn batch_bytes(columns: &Columns) -> usize {
-    columns.values().map(|(o, d)| o.len() + d.len()).sum()
+    columns.values().map(|(_, o, d)| o.len() + d.len()).sum()
 }
 
 #[pyfunction]

@@ -38,9 +38,9 @@ def test_lazy_projection(monkeypatch):
     projected = []
     native = binseq._FilteredScan
 
-    def trace(path, inputs, names, patterns):
+    def trace(path, inputs, names, patterns, tags):
         projected.append(inputs)
-        return native(path, inputs, names, patterns)
+        return native(path, inputs, names, patterns, tags)
 
     monkeypatch.setattr(binseq, "_FilteredScan", trace)
     q = binseq.scan_cbq(CBQ).select(pl.col("length_2").mean())
@@ -90,7 +90,7 @@ def test_gc_fraction():
 
 
 def test_v2_tags_and_absent_quality():
-    reads = binseq.scan_cbq(DATA / "launch-v2.cbq")
+    reads = binseq.scan_cbq(DATA / "launch-v2.cbq", tags={})
     assert "quality_1" not in reads.collect_schema()
     assert reads.select(
         "record_id", "sequence_1", "header_1", "tags"

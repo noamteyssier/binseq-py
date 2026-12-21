@@ -1,5 +1,7 @@
 //! Decode predicate columns in parallel, then gather only surviving records.
-use super::{Buffers, Field, allocate, columns, fetch::gather_sorted, invalid, projection};
+use super::{
+    Buffers, Field, allocate, columns, fetch::gather_sorted, invalid, projection, tags::TagSpec,
+};
 use binseq::{
     BinseqRecord,
     cbq::{AttributeSet, MmapReader},
@@ -36,9 +38,10 @@ impl FilteredScan {
         inputs: Vec<String>,
         names: Vec<String>,
         patterns: Vec<(String, String)>,
+        tags: Option<Vec<TagSpec>>,
     ) -> PyResult<Self> {
         let mut reader = MmapReader::new(path).map_err(invalid)?;
-        let schema = columns(&reader.header());
+        let schema = columns(&reader.header(), tags)?;
         let (fields, attrs) = projection(&schema, &inputs)?;
         let mut literals = BTreeMap::new();
         for (name, pattern) in patterns {
@@ -133,7 +136,7 @@ impl FilteredScan {
                 if !matched {
                     continue;
                 }
-                for (&field, buffer) in self.fields.iter().zip(&mut buffers) {
+                for (field, buffer) in self.fields.iter().zip(&mut buffers) {
                     field.append(&record, buffer)?;
                 }
                 rows += 1;
