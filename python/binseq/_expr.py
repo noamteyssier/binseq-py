@@ -1,10 +1,14 @@
 """Row-local sequence operations shared by Polars and CBQ projections."""
 
+import re
 from dataclasses import dataclass
+from functools import partial
 
 import polars as pl
 import pyarrow as pa
 
+from ._grep import _buffers
+from ._native import build_tags as _build_tags
 from ._native import reverse_complement as _reverse_complement
 
 
@@ -217,3 +221,90 @@ def expr(**features: Feature) -> pl.Expr:
             raise TypeError(f"{name} must be a segment feature")
         fields.append(feature.to_polars().alias(name))
     return pl.struct(fields)
+
+
+_TAG_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]")
+
+
+def _fixed(column: pl.Series) -> bytes:
+    array = column.to_arrow()
+    if array.offset:
+        array = pa.concat_arrays([array])
+    return bytes(array.buffers()[1])
+
+
+def _tag_field(key: str, column: pl.Series):
+    valid = _fixed(column.is_not_null().cast(pl.UInt8))
+    if column.dtype == pl.String:
+        return key, ord("Z"), valid, *_buffers([column])[0]
+    if column.dtype.is_integer():
+        return key, ord("i"), valid, b"", _fixed(column.cast(pl.Int64).fill_null(0))
+    if column.dtype.is_float():
+        return key, ord("f"), valid, b"", _fixed(column.cast(pl.Float32).fill_null(0))
+    raise TypeError(f"tag {key} must be a String, integer or float column")
+
+
+def _tags(batch: pl.Series, *, base: bool) -> pl.Series:
+    columns = batch.struct.unnest().get_columns()
+    if base:
+        if columns[0].dtype != pl.Binary:
+            raise TypeError("base tags must be a Binary column")
+        base_buffers, columns = _buffers(columns[:1])[0], columns[1:]
+    else:
+        base_buffers = None
+    fields = [_tag_field(c.name, c) for c in columns]
+    offsets, data = _build_tags(len(batch), base_buffers, fields)
+    array = pa.Array.from_buffers(
+        pa.large_binary(), len(batch), [None, pa.py_buffer(offsets), pa.py_buffer(data)]
+    )
+    return pl.Series("tags", array)
+
+
+def tags(base: str | pl.Expr | None = None, **fields: str | pl.Expr) -> pl.Expr:
+    """Build SAM/BAM auxiliary tags for the `tags` column of `write_cbq`.
+
+    The tag type follows each field's dtype: String gives `Z`, integers give
+    the smallest BAM integer type that holds the value (as htslib writes them),
+    and floats give `f`. A null value leaves that tag out of the row. Tags
+    appear in argument order, after any `base` tags.
+
+    Args:
+        base: Existing Binary tags to keep, such as the `tags` column of
+            `scan_cbq`. Null counts as no tags.
+        **fields: Two-character tag keys mapped to column names or
+            expressions. Use `pl.lit` for a constant.
+
+    Returns:
+        A Binary expression named `tags`.
+
+    Raises:
+        ValueError: A key is invalid, a `base` row already has the key, a
+            string contains NUL or an integer is outside the BAM range.
+        TypeError: A field is not a String, integer or float column.
+
+    Example:
+        >>> import polars as pl
+        >>> df = pl.DataFrame({"bc": ["ACGT", None], "id": [3, 300]})
+        >>> df.select(tags(CB="bc", BI="id"))["tags"].to_list()
+        [b'CBZACGT\\x00BIC\\x03', b'BIS,\\x01']
+    """
+    for key in fields:
+        if not _TAG_KEY.fullmatch(key):
+            raise ValueError(f"invalid tag key {key!r}")
+    if base is None and not fields:
+        raise ValueError("provide base tags or at least one tag field")
+    exprs = [pl.col(e) if isinstance(e, str) else e for e in fields.values()]
+    exprs = [e.alias(k) for k, e in zip(fields, exprs)]
+    if base is not None:
+        exprs.insert(
+            0, (pl.col(base) if isinstance(base, str) else base).alias("_base")
+        )
+    return (
+        pl.struct(exprs)
+        .map_batches(
+            partial(_tags, base=base is not None),
+            return_dtype=pl.Binary,
+            is_elementwise=True,
+        )
+        .alias("tags")
+    )

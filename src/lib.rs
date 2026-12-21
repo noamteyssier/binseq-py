@@ -13,6 +13,7 @@ use binseq::{
 use pyo3::{
     exceptions::{PyOSError, PyValueError},
     prelude::*,
+    pybacked::PyBackedBytes,
 };
 
 fn invalid(err: binseq::Error) -> PyErr {
@@ -209,6 +210,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<grep::Matcher>()?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(reverse_complement, module)?)?;
+    module.add_function(wrap_pyfunction!(build_tags, module)?)?;
     module.add_class::<BaseComposition>()?;
     module.add_function(wrap_pyfunction!(fetch::fetch, module)?)?;
     module.add_class::<Scan>()
@@ -239,6 +241,95 @@ fn reverse_complement(py: Python<'_>, offsets: &[u8], data: &[u8]) -> PyResult<V
             start = end;
         }
         Ok(out)
+    })
+}
+
+type TagField = (String, u8, PyBackedBytes, PyBackedBytes, PyBackedBytes);
+
+/// Build SAM/BAM aux bytes per row, appended to `base` (offsets, data) when given.
+/// Each field is (key, kind, validity bytes, offsets, values): kind `Z` reads
+/// large string offsets, `i` reads i64 values and `f` reads f32 values. Rows whose
+/// validity byte is 0 skip that tag. Returns large binary (offsets, data).
+#[pyfunction]
+#[pyo3(signature = (rows, base, fields))]
+fn build_tags(
+    py: Python<'_>,
+    rows: usize,
+    base: Option<(PyBackedBytes, PyBackedBytes)>,
+    fields: Vec<TagField>,
+) -> PyResult<(Vec<u8>, Vec<u8>)> {
+    let fields = fields
+        .iter()
+        .map(|(key, kind, valid, offsets, values)| {
+            let key: [u8; 2] = key
+                .as_bytes()
+                .try_into()
+                .map_err(|_| PyValueError::new_err(format!("invalid tag key {key:?}")))?;
+            let width = match kind {
+                b'Z' => 0,
+                b'i' => 8,
+                b'f' => 4,
+                _ => return Err(PyValueError::new_err("unknown tag kind")),
+            };
+            if valid.len() < rows || values.len() < rows * width {
+                return Err(PyValueError::new_err("invalid tag buffer size"));
+            }
+            Ok((key, *kind, &valid[..], &offsets[..], &values[..]))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let err = |row: usize, msg: String| PyValueError::new_err(format!("tags at row {row}: {msg}"));
+    py.detach(|| {
+        let mut offsets = Vec::with_capacity((rows + 1) * 8);
+        offsets.extend_from_slice(&0u64.to_ne_bytes());
+        let mut data = Vec::new();
+        let mut buf = binseq::TagBuf::new();
+        for row in 0..rows {
+            let old = match &base {
+                Some((o, d)) => binseq::Tags::parse(grep::sequence(o, d, row)?)
+                    .map_err(|e| err(row, e.to_string()))?,
+                None => binseq::Tags::EMPTY,
+            };
+            buf.clear();
+            for &(key, kind, valid, offs, values) in &fields {
+                if valid[row] == 0 {
+                    continue;
+                }
+                let name = String::from_utf8_lossy(&key);
+                // ponytail: no replace; dropping an entry needs raw entry bounds from binseq
+                if old.get(&key).is_some() {
+                    return Err(err(row, format!("{name} is already set")));
+                }
+                match kind {
+                    b'Z' => {
+                        let s = grep::sequence(offs, values, row)?;
+                        if s.contains(&0) {
+                            return Err(err(row, format!("{name} contains NUL")));
+                        }
+                        buf.push_str(&key, s);
+                    }
+                    b'i' => {
+                        let v =
+                            i64::from_ne_bytes(values[row * 8..row * 8 + 8].try_into().unwrap());
+                        if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&v) {
+                            return Err(err(
+                                row,
+                                format!("{name} value {v} does not fit a BAM integer"),
+                            ));
+                        }
+                        buf.push_int(&key, v);
+                    }
+                    _ => {
+                        let v =
+                            f32::from_ne_bytes(values[row * 4..row * 4 + 4].try_into().unwrap());
+                        buf.push_float(&key, v);
+                    }
+                }
+            }
+            data.extend_from_slice(old.as_bytes());
+            data.extend_from_slice(buf.as_bytes());
+            offsets.extend_from_slice(&(data.len() as u64).to_ne_bytes());
+        }
+        Ok((offsets, data))
     })
 }
 

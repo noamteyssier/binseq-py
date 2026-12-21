@@ -24,6 +24,7 @@ Sequence features:
 - `match_patterns` returns the matching pattern IDs for each record.
 - `count_patterns` returns a lazy table of per-pattern record counts.
 - `base_composition` counts bases at each position of a sequence column.
+- `tags` builds SAM/BAM tags from columns for the writer's `tags` column.
 
 Writing:
 
@@ -273,7 +274,8 @@ binseq.write_cbq(sample, "sample.cbq", metadata={"sample": "hits"})
 Sequences must be ASCII. Case is preserved, so soft-masked (lowercase)
 bases round-trip exactly.
 Empty sequences are allowed and each quality must match its sequence length.
-Supply valid SAM/BAM auxiliary bytes for tags. Output uses CBQ v2 and the
+Supply valid SAM/BAM auxiliary bytes for tags, or build them from columns
+with `binseq.tags(base="tags", CB="barcode")`. Output uses CBQ v2 and the
 upstream codec defaults. The writer finishes the index in a temporary sibling
 file before publishing. To replace an existing file pass `overwrite=True`.
 
@@ -303,7 +305,7 @@ import polars as pl
 import pyarrow as pa
 from polars.io.plugins import register_io_source
 
-from ._expr import Feature, Segment, expr, gc_fraction, revcomp, segment
+from ._expr import Feature, Segment, expr, gc_fraction, revcomp, segment, tags
 from ._features import scan_features
 from ._grep import (
     _push_literals,
@@ -334,6 +336,7 @@ __all__ = [
     "expr",
     "gc_fraction",
     "revcomp",
+    "tags",
     "grep",
     "match_patterns",
     "count_patterns",
