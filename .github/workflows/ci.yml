@@ -31,24 +31,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: binseq-py
-      # Keep the sibling path used by Cargo until BINSEQ 0.12 is published.
-      - uses: actions/checkout@v7
-        with:
-          repository: noamteyssier/binseq
-          ref: aac4bec366f77aa1d1a873a7f27ac94eb2f08a92
-          path: binseq
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - name: Install dependencies
-        working-directory: binseq-py
         run: uv sync --locked --no-install-project
       - name: Formatting, linting and types
         if: matrix.python == '3.11'
-        working-directory: binseq-py
         run: |
           cargo fmt --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
@@ -57,12 +47,10 @@ jobs:
           uv run --no-sync ty check
       - name: Rust tests
         if: matrix.python == '3.11'
-        working-directory: binseq-py
         run: |
           cargo test --locked --all-features
           cargo test --locked --all-features --release
       - name: Test installed wheel
-        working-directory: binseq-py
         run: |
           uv run --no-sync maturin build --release --locked -i python --out dist
           uv pip install "${{ matrix.arrow }}" dist/*.whl

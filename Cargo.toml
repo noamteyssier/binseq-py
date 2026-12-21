@@ -10,7 +10,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-binseq = { version = "=0.12.0", path = "../binseq", features = ["paraseq"] }
+binseq = { git = "https://github.com/noamteyssier/binseq", rev = "aac4bec366f77aa1d1a873a7f27ac94eb2f08a92", features = ["paraseq"] }
 pyo3 = { version = "0.27", features = ["extension-module"] }
 aho-corasick = "1"
 regex = "1"
