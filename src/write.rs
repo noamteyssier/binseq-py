@@ -147,9 +147,9 @@ impl Layout {
                 record = record.tags(base.as_bytes());
             } else {
                 merged.clear();
-                for (tag, entry) in tags::entries(base) {
+                for tag in &base {
                     if !typed.iter().any(|(key, ..)| *key == tag.key) {
-                        merged.extend_from_slice(entry);
+                        merged.extend_from_slice(tag.as_bytes());
                     }
                 }
                 values.clear();

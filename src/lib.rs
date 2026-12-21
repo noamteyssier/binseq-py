@@ -218,9 +218,9 @@ impl Field {
             Self::Header(i) => record.seg_header(*i),
             Self::Tags => record.tags().as_bytes(),
             Self::TagsOther(keys) => {
-                for (tag, entry) in tags::entries(record.tags()) {
+                for tag in &record.tags() {
                     if !keys.contains(&tag.key) {
-                        data.extend_from_slice(entry);
+                        data.extend_from_slice(tag.as_bytes());
                     }
                 }
                 &[]

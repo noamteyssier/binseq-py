@@ -1,7 +1,7 @@
 //! Typed columns for SAM/BAM tags.
 use super::invalid;
 use binseq::{
-    BinseqRecord, Tag, TagValue, Tags,
+    BinseqRecord, TagValue,
     cbq::{Attribute, AttributeSet, Reader},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -65,16 +65,6 @@ pub fn parse(key: &str, kind: &str) -> PyResult<([u8; 2], TagKind)> {
         .try_into()
         .map_err(|_| PyValueError::new_err(format!("invalid tag key {key:?}")))?;
     Ok((key, kind))
-}
-
-/// Each tag with its stored bytes (key, type and value).
-pub fn entries(tags: Tags<'_>) -> impl Iterator<Item = (Tag<'_>, &[u8])> {
-    let mut iter = tags.iter();
-    std::iter::from_fn(move || {
-        let before = iter.as_bytes();
-        let tag = iter.next()?;
-        Some((tag, &before[..before.len() - iter.as_bytes().len()]))
-    })
 }
 
 pub fn mismatch(key: &[u8; 2], record: u64) -> PyErr {
