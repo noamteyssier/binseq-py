@@ -14,7 +14,7 @@ DATA = Path(__file__).resolve().parent / "data"
 
 @pytest.mark.parametrize("name", ["subset.cbq", "launch-v2.cbq"])
 def test_roundtrip(tmp_path, name):
-    original = bq.read_cbq(DATA / name)
+    original = bq.read_cbq(DATA / name, tags={})
     path = tmp_path / "copy.cbq"
     meta = {"sample": "Δ", "segment.0": "R1"}
     for frame in [original, original.slice(3, 9000), original.clear()]:
@@ -24,7 +24,7 @@ def test_roundtrip(tmp_path, name):
         assert info.metadata == meta
         assert info.num_records == frame.height
         assert_frame_equal(
-            bq.read_cbq(path),
+            bq.read_cbq(path, tags={}),
             frame.with_columns(
                 pl.int_range(pl.len(), dtype=pl.UInt64).alias("record_id")
             ),
@@ -47,7 +47,7 @@ def test_segments(tmp_path):
     info = bq.inspect_cbq(path)
     assert info.num_segments == 3 and info.has_flags
     assert not info.has_qualities and not info.has_headers
-    result = bq.read_cbq(path)
+    result = bq.read_cbq(path, tags={})
     assert result["length_1"].to_list() == [2, 0]
     assert_frame_equal(
         result.select(frame.drop("length_1").columns),

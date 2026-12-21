@@ -15,7 +15,7 @@ def test_sink_order(tmp_path, size):
         bq.scan_cbq(CBQ)
         .filter(pl.col("record_id") % 5 != 0)
         .slice(101, size)
-        .select(pl.col("sequence_2").str.slice(1).alias("sequence_1"), "tags")
+        .select(pl.col("sequence_2").str.slice(1).alias("sequence_1"), "tags_other")
     )
     eager = tmp_path / "eager.cbq"
     streamed = tmp_path / "streamed.cbq"

@@ -160,9 +160,9 @@ def test_literal_pushdown(monkeypatch, engine):
     plans = []
     native = binseq._FilteredScan
 
-    def trace(path, inputs, names, patterns):
+    def trace(path, inputs, names, patterns, tags):
         plans.append(dict(patterns))
-        return native(path, inputs, names, patterns)
+        return native(path, inputs, names, patterns, tags)
 
     monkeypatch.setattr(binseq, "_FilteredScan", trace)
     reads = scan_cbq(Path(__file__).resolve().parent / "data/subset.cbq")

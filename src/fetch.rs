@@ -1,4 +1,4 @@
-use super::{Buffers, allocate, columns, invalid, projection};
+use super::{Buffers, allocate, columns, invalid, projection, tags::TagSpec};
 use binseq::{BinseqRecord, cbq::MmapReader};
 use pyo3::{
     exceptions::{PyIndexError, PyOSError},
@@ -19,10 +19,11 @@ pub fn fetch(
     path: PathBuf,
     ids: Vec<u64>,
     names: Option<Vec<String>>,
+    tags: Option<Vec<TagSpec>>,
 ) -> PyResult<Selection> {
     py.detach(|| {
         let mut reader = MmapReader::new(path).map_err(invalid)?;
-        let schema = columns(&reader.header());
+        let schema = columns(&reader.header(), tags)?;
         let names = names.unwrap_or_else(|| schema.iter().map(|(name, _)| name.clone()).collect());
         let (fields, attrs) = projection(&schema, &names)?;
         reader.set_decode(attrs);
@@ -76,7 +77,7 @@ pub(crate) fn gather_sorted(
         let block = reader.read_block(i).map_err(invalid)?;
         for record in block.records() {
             if wanted.peek() == Some(&record.index()) {
-                for (&field, buffer) in fields.iter().zip(&mut buffers) {
+                for (field, buffer) in fields.iter().zip(&mut buffers) {
                     field.append(&record, buffer)?;
                 }
                 wanted.next();

@@ -24,7 +24,6 @@ Sequence features:
 - `match_patterns` returns the matching pattern IDs for each record.
 - `count_patterns` returns a lazy table of per-pattern record counts.
 - `base_composition` counts bases at each position of a sequence column.
-- `tags` builds SAM/BAM tags from columns for the writer's `tags` column.
 
 Writing:
 
@@ -45,7 +44,8 @@ A pair stays on one row, and additional segments use suffixes 3, 4, and so on.
 | sequence_1 | String | Decoded sequence, expected to be ASCII |
 | quality_1 | Binary | Quality bytes as stored, when present |
 | header_1 | Binary | Header bytes as stored, when present |
-| tags | Binary | Raw SAM/BAM auxiliary bytes, empty for untagged records |
+| tag_XX | String, Int64 or Float32 | SAM/BAM tag `XX`, null for records without it |
+| tags_other | Binary | Raw SAM/BAM auxiliary bytes of the tags without a column |
 
 ## Query a CBQ file
 
@@ -68,8 +68,9 @@ print(summary.explain())
 print(summary.collect())
 ```
 
-`scan_cbq` reads the file header and metadata to discover the schema. Each
-execution opens a new reader. `read_cbq` eagerly collects the entire file.
+`scan_cbq` reads the file header, metadata and first tags to discover the
+schema. Each execution opens a new reader. `read_cbq` eagerly collects the
+entire file.
 `gc_fraction` builds a Polars expression and accepts a column name or expression.
 It counts G and C case-insensitively, includes ambiguous bases in the denominator,
 and returns null for an empty read. The example averages per-read fractions.
@@ -102,6 +103,29 @@ skipped attributes are not validated.
 
 The Polars I/O plugin interface is unstable, so the dependency range targets
 the tested 2.2 series.
+
+## SAM/BAM tags
+
+Each SAM/BAM tag has its own column, named after its key and sorted by it.
+Type `Z` reads as String, the integer types as Int64 and `f` as Float32.
+
+```python
+tagged = binseq.scan_cbq("tests/data/launch-v2.cbq")
+assert tagged.collect_schema()["tag_CB"] == pl.String
+assert tagged.filter(pl.col("tag_CB") == "ACGT").collect().height == 6
+```
+
+The columns are inferred from the first 10,000 records of each file, rounded
+up to whole blocks. Change that with `infer_tags_length`, or use `None` to read
+whole files. `tags_other` keeps the remaining tags of each record as stored:
+those first seen later, `A`, `H` and `B` tags, strings that are not UTF-8, and
+keys with conflicting types.
+A later value that does not fit its column raises an error.
+
+Pass `tags={"CB": pl.String, "NM": pl.Int64}` to choose the columns yourself
+and skip the inference. An `A` or `H` tag can be requested as String, but is
+then written back as `Z`. Use `tags={}` for one raw Binary `tags` column.
+`read_cbq` and `fetch_cbq` take the same options.
 
 ## Fetch records by ID
 
@@ -252,9 +276,8 @@ print(reads.select(either.sum().alias("hits"), either.mean().alias("fraction")).
 
 Supply 1–255 contiguous String columns `sequence_1` through `sequence_N`.
 Optional Binary `header_N` and `quality_N` groups must each cover all segments
-when present. Use UInt64 `flag` and Binary `tags` for record attributes.
-Empty tag bytes mean no tags. Omitted headers, qualities and flags stay
-absent. The reader always exposes a tags column. Nulls are rejected.
+when present. Use UInt64 `flag` for record flags. Omitted headers, qualities
+and flags stay absent. Nulls are rejected except in tag columns.
 Select the desired columns explicitly after analysis since extra columns
 are rejected. UInt64 `record_id` and UInt32 `length_N` are accepted but
 regenerated from output order and edited sequences.
@@ -263,6 +286,24 @@ Metadata is an explicit string mapping. Copy `inspect_cbq(path).metadata`
 and remove stale statistics after filtering. Update zero-based labels
 such as `segment.0` when selecting or reordering segments. Numeric labels
 outside the output segment range are rejected.
+
+### Output tags
+
+Name a column `tag_XX` to write tag `XX`. String columns are stored as `Z`,
+integers as the smallest BAM integer type that holds the value, and Float32 or
+Float64 as `f`. Values too large for these types are rejected. A null leaves the
+tag out of that record, so `with_columns(tag_NM=None)` removes a tag.
+
+```python
+edited = tagged.with_columns(tag_BC=pl.col("tag_CB"), tag_NM=pl.lit(3)).drop("tag_CB")
+binseq.sink_cbq(edited, "retagged.cbq")
+assert binseq.read_cbq("retagged.cbq", tags={})["tags"][0] == b"BCZACGT\\0NMC\\x03"
+```
+
+A Binary `tags_other` or raw `tags` column, but not both, supplies further tags
+as valid SAM/BAM auxiliary bytes. They come first in the record, followed by
+the tag columns in order. A `tag_XX` column replaces that tag in the raw bytes,
+also when it is null.
 
 ### Write a DataFrame
 
@@ -274,10 +315,8 @@ binseq.write_cbq(sample, "sample.cbq", metadata={"sample": "hits"})
 Sequences must be ASCII. Case is preserved, so soft-masked (lowercase)
 bases round-trip exactly.
 Empty sequences are allowed and each quality must match its sequence length.
-Supply valid SAM/BAM auxiliary bytes for tags, or build them from columns
-with `binseq.tags(base="tags", CB="barcode")`. Output uses CBQ v2 and the
-upstream codec defaults. The writer finishes the index in a temporary sibling
-file before publishing. To replace an existing file pass `overwrite=True`.
+Output uses CBQ v2 and the upstream codec defaults. The writer finishes the
+index in a temporary sibling file before publishing. To replace an existing file pass `overwrite=True`.
 
 ### Stream a LazyFrame
 
@@ -289,23 +328,24 @@ assert binseq.inspect_cbq("hits.cbq").num_records == 283
 
 The sink requests ordered batches of 8,192 rows and uses the same writer
 and overwrite policy as `write_cbq`. Keep all stored fields for a lossless
-copy. A projection that drops a field omits it from the output. Polars
-may buffer additional data for operations such as global sorts.
+copy, except that typed tags can change order and integer width. A projection
+that drops a field omits it from the output. Polars may buffer additional data for operations such as global sorts.
 
 For bqtools compatibility use `metadata={"segments": "R1,R2"}` for a
 paired file. Supply one unique, file-safe label per segment in order.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from operator import index
 from pathlib import Path
+import re
 
 import polars as pl
 import pyarrow as pa
 from polars.io.plugins import register_io_source
 
-from ._expr import Feature, Segment, expr, gc_fraction, revcomp, segment, tags
+from ._expr import Feature, Segment, _integer, expr, gc_fraction, revcomp, segment
 from ._features import scan_features
 from ._grep import (
     _push_literals,
@@ -317,9 +357,10 @@ from ._grep import (
 from ._native import FilteredScan as _FilteredScan
 from ._native import Scan as _Scan
 from ._native import fetch as _fetch
+from ._native import infer_tags as _infer_tags
 from ._native import inspect as _inspect
 from ._native import thread_pool_size
-from ._write import encode_cbq, sink_cbq, write_cbq
+from ._write import _TAG_KEY, encode_cbq, sink_cbq, write_cbq
 
 __all__ = [
     "encode_cbq",
@@ -336,7 +377,6 @@ __all__ = [
     "expr",
     "gc_fraction",
     "revcomp",
-    "tags",
     "grep",
     "match_patterns",
     "count_patterns",
@@ -348,6 +388,8 @@ __all__ = [
 _TYPES = {
     "u64": (pl.UInt64, pa.uint64()),
     "u32": (pl.UInt32, pa.uint32()),
+    "i64": (pl.Int64, pa.int64()),
+    "f32": (pl.Float32, pa.float32()),
     "binary": (pl.Binary, pa.large_binary()),
     # Validate UTF-8 through a strict Polars cast before exposing strings.
     "str": (pl.String, pa.large_binary()),
@@ -356,9 +398,9 @@ _TYPES = {
 
 def _frame(schema, size, buffers):
     columns = []
-    for (name, kind), (offsets, data) in zip(schema, buffers, strict=True):
+    for (name, kind), (valid, offsets, data) in zip(schema, buffers, strict=True):
         dtype, arrow_type = _TYPES[kind]
-        parts = [None]
+        parts = [None if valid is None else pa.py_buffer(valid)]
         if offsets is not None:
             parts.append(pa.py_buffer(offsets))
         parts.append(pa.py_buffer(data))
@@ -367,11 +409,32 @@ def _frame(schema, size, buffers):
     return pl.DataFrame(columns) if columns else pl.DataFrame(height=size)
 
 
+def _tag_fields(paths, tags, infer_tags_length):
+    """List the (key, kind) of each tag column, or None for one raw column."""
+    if infer_tags_length is not None:
+        _integer("infer_tags_length", infer_tags_length, 1, 2**63 - 1)
+    if tags is None:
+        return _infer_tags(paths, infer_tags_length)
+    if not isinstance(tags, Mapping):
+        raise TypeError("tags must map tag keys to Polars types")
+    fields = []
+    for key, dtype in tags.items():
+        if not isinstance(key, str) or not re.fullmatch(_TAG_KEY, key):
+            raise ValueError(f"invalid tag key {key!r}")
+        kinds = [k for k in ("str", "i64", "f32") if _TYPES[k][0] == dtype]
+        if not kinds:
+            raise TypeError(f"tag {key} must be String, Int64 or Float32, got {dtype}")
+        fields.append((key, kinds[0]))
+    return sorted(fields) or None
+
+
 def fetch_cbq(
     path: str | Path,
     record_ids: Iterable[int],
     *,
     columns: Iterable[str] | None = None,
+    tags: Mapping[str, pl.DataType | type[pl.DataType]] | None = None,
+    infer_tags_length: int | None = 10_000,
 ) -> pl.DataFrame:
     """Fetch records by ID in request order, retaining duplicates.
 
@@ -384,14 +447,21 @@ def fetch_cbq(
         record_ids: Zero-based record IDs. Repeats are returned repeatedly.
         columns: Column names to return, from the `scan_cbq` schema.
             Defaults to all columns.
+        tags: Tag keys mapped to `pl.String`, `pl.Int64` or `pl.Float32`,
+            instead of inferring them. A key missing from the file gives a
+            null column. Use `{}` for a single raw `tags` column.
+        infer_tags_length: Records to infer the tag columns from, rounded
+            up to whole blocks, or `None` for the whole file.
 
     Returns:
         An eager DataFrame with one row per requested ID.
 
     Raises:
         IndexError: An ID is outside the file.
-        TypeError: `record_ids` is not an iterable of integers.
-        ValueError: `columns` contains duplicates.
+        TypeError: `record_ids` is not an iterable of integers, or a type in
+            `tags` is not supported.
+        ValueError: `columns` contains duplicates or unknown names, a key in
+            `tags` is invalid, or a tag does not fit its column.
 
     Example:
         >>> rows = fetch_cbq("tests/data/subset.cbq", [7, 7], columns=["record_id"])
@@ -413,7 +483,9 @@ def fetch_cbq(
     names = None if columns is None else list(columns)
     if names is not None and len(set(names)) != len(names):
         raise ValueError("Duplicate CBQ columns")
-    schema, buffers, size, order = _fetch(Path(path), ids, names)
+    tagged = names is None or any(str(name).startswith("tag") for name in names)
+    fields = _tag_fields([path] if tagged else [], tags, infer_tags_length)
+    schema, buffers, size, order = _fetch(Path(path), ids, names, fields)
     if not schema:
         return pl.DataFrame(height=len(ids))
     frame = _frame(schema, size, buffers)
@@ -442,6 +514,8 @@ def scan_cbq(
     source: str | Path | Iterable[str | Path],
     *,
     include_file_paths: str | None = None,
+    tags: Mapping[str, pl.DataType | type[pl.DataType]] | None = None,
+    infer_tags_length: int | None = 10_000,
 ) -> pl.LazyFrame:
     """Scan local CBQ files lazily, keeping all segments of a record on one row.
 
@@ -455,18 +529,32 @@ def scan_cbq(
     the same segments and stored fields. `record_id` restarts at zero in
     each file, so add `include_file_paths` to tell records apart.
 
+    Each SAM/BAM tag found at the start of the files gets a typed `tag_XX`
+    column: `Z` as String, integers as Int64 and `f` as Float32. Null means
+    the record does not have the tag. All other tags stay in `tags_other`
+    as raw bytes, including `A`, `H` and `B` tags and keys with conflicting
+    types. An `A` or `H` tag requested as String is written back as `Z`.
+
     Args:
         source: Local CBQ v1 or v2 file, or several of them.
         include_file_paths: Name of a String column holding each record's
             source path, as given.
+        tags: Tag keys mapped to `pl.String`, `pl.Int64` or `pl.Float32`,
+            instead of inferring them. A key missing from the files gives a
+            null column. Use `{}` for a single raw `tags` column.
+        infer_tags_length: Records of each file to infer the tag columns
+            from, rounded up to whole blocks, or `None` for whole files.
 
     Returns:
         A LazyFrame with `record_id`, `flag`, `length_N`, `sequence_N`,
-        `quality_N`, `header_N` and `tags` columns, as stored in the files.
+        `quality_N`, `header_N`, `tag_XX` and `tags_other` columns, as
+        stored in the files.
 
     Raises:
-        ValueError: No files are given, their schemas differ, or
-            `include_file_paths` names an existing column.
+        TypeError: A type in `tags` is not supported.
+        ValueError: No files are given, their schemas differ, a key in `tags`
+            is invalid, or `include_file_paths` names an existing column.
+            Collecting raises it for a tag that does not fit its column.
 
     Example:
         >>> reads = scan_cbq("tests/data/subset.cbq")
@@ -479,7 +567,8 @@ def scan_cbq(
     paths = [source] if isinstance(source, (str, Path)) else list(source)
     if not paths:
         raise ValueError("scan_cbq needs at least one path")
-    frames = [_scan_file(path) for path in paths]
+    fields = _tag_fields(paths, tags, infer_tags_length)
+    frames = [_scan_file(path, fields) for path in paths]
     schema = frames[0].collect_schema()
     for path, frame in zip(paths[1:], frames[1:]):
         if frame.collect_schema() != schema:
@@ -497,9 +586,9 @@ def scan_cbq(
     return frames[0] if len(frames) == 1 else pl.concat(frames)
 
 
-def _scan_file(path: str | Path) -> pl.LazyFrame:
+def _scan_file(path: str | Path, tags: list[tuple[str, str]] | None) -> pl.LazyFrame:
     path = Path(path).absolute()
-    fields = dict(_Scan(path).schema())
+    fields = dict(_Scan(path, tags).schema())
     schema = {name: _TYPES[kind][0] for name, kind in fields.items()}
 
     def source(with_columns, predicate, n_rows, batch_size):
@@ -515,7 +604,7 @@ def _scan_file(path: str | Path) -> pl.LazyFrame:
                 missing = [name for name in names if name not in inputs]
                 patterns, residual = _push_literals(predicate)
             try:
-                filtered = _FilteredScan(path, inputs, missing, patterns)
+                filtered = _FilteredScan(path, inputs, missing, patterns, tags)
             except OSError:
                 pass  # The sequential reader also supports unindexed files.
             else:
@@ -524,7 +613,7 @@ def _scan_file(path: str | Path) -> pl.LazyFrame:
                 )
                 return
 
-        reader = _Scan(path)
+        reader = _Scan(path, tags)
         reader.project(names)
         while n_rows is None or n_rows > 0:
             batch = reader.next_batch(n_rows)
@@ -545,20 +634,29 @@ def read_cbq(
     source: str | Path | Iterable[str | Path],
     *,
     include_file_paths: str | None = None,
+    tags: Mapping[str, pl.DataType | type[pl.DataType]] | None = None,
+    infer_tags_length: int | None = 10_000,
 ) -> pl.DataFrame:
     """Load all records and attributes of local CBQ files.
 
-    Equivalent to `scan_cbq(source, include_file_paths=...).collect()`.
+    Equivalent to `scan_cbq(source, ...).collect()` with the same options.
 
     Args:
         source: Local CBQ v1 or v2 file, or several with one schema.
         include_file_paths: Name of a String column holding each record's
             source path, as given.
+        tags: Tag columns to read, as in `scan_cbq`.
+        infer_tags_length: Records to infer them from, as in `scan_cbq`.
 
     Returns:
         An eager DataFrame with the `scan_cbq` schema.
     """
-    return scan_cbq(source, include_file_paths=include_file_paths).collect()
+    return scan_cbq(
+        source,
+        include_file_paths=include_file_paths,
+        tags=tags,
+        infer_tags_length=infer_tags_length,
+    ).collect()
 
 
 @dataclass(frozen=True)

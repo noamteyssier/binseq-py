@@ -3,12 +3,15 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 import polars as pl
 import pyarrow as pa
 
 from ._native import encode_cbq as _encode_cbq
 from ._native import write as _write
+
+_TAG_KEY = "[A-Za-z][A-Za-z0-9]"
 
 
 @dataclass(frozen=True)
@@ -18,13 +21,35 @@ class Layout:
     qualities: bool
     flags: bool
     tags: bool
+    # (key, kind) of each tag_XX column
+    tag_fields: tuple[tuple[str, str], ...] = ()
+
+
+def _tag_kind(name: str, dtype: pl.DataType) -> str:
+    # A Null column, such as pl.lit(None), has no values to type.
+    if dtype in (pl.String, pl.Null):
+        return "str"
+    if dtype.is_integer():
+        return "i64"
+    if dtype in (pl.Float32, pl.Float64):
+        return "f32"
+    raise TypeError(
+        f"{name} must be a String, integer, Float32 or Float64 column, got {dtype}"
+    )
 
 
 def layout(schema: pl.Schema) -> Layout:
     count = sum(name.startswith("sequence_") for name in schema)
     if not 1 <= count <= 255:
         raise ValueError("expected sequence_1 through sequence_N (1–255 segments)")
-    expected = {"flag": pl.UInt64, "tags": pl.Binary, "record_id": pl.UInt64}
+    if "tags" in schema and "tags_other" in schema:
+        raise ValueError("tags and tags_other cannot both be written")
+    expected = {
+        "flag": pl.UInt64,
+        "tags": pl.Binary,
+        "tags_other": pl.Binary,
+        "record_id": pl.UInt64,
+    }
     headers = any(name.startswith("header_") for name in schema)
     qualities = any(name.startswith("quality_") for name in schema)
     for i in range(1, count + 1):
@@ -38,12 +63,23 @@ def layout(schema: pl.Schema) -> Layout:
             if name not in schema:
                 raise ValueError(f"missing CBQ column {name}")
         expected.update(required)
+    tag_fields = []
     for name, dtype in schema.items():
+        if re.fullmatch(f"tag_{_TAG_KEY}", name):
+            tag_fields.append((name[4:], _tag_kind(name, dtype)))
+            continue
         if name not in expected:
             raise ValueError(f"unknown CBQ column {name}")
         if dtype != expected[name]:
             raise TypeError(f"{name} must be {expected[name]}, got {dtype}")
-    return Layout(count, headers, qualities, "flag" in schema, "tags" in schema)
+    return Layout(
+        count,
+        headers,
+        qualities,
+        "flag" in schema,
+        "tags" in schema or "tags_other" in schema,
+        tuple(tag_fields),
+    )
 
 
 def metadata_items(metadata: Mapping[str, str] | None, segments: int):
@@ -74,27 +110,50 @@ def metadata_items(metadata: Mapping[str, str] | None, segments: int):
     return items
 
 
+def _tag_values(column: pl.Series, start: int) -> pl.Series:
+    if column.dtype == pl.Null:
+        return column.cast(pl.String)
+    if column.dtype.is_float():
+        values, kind = column.cast(pl.Float32), "float"
+        lost = values.is_infinite() & column.is_finite()
+    elif column.dtype.is_integer():
+        values, kind = column.cast(pl.Int64, strict=False), "integer"
+        lost = values.is_null() & column.is_not_null()
+    else:
+        return column
+    if lost.any():
+        row = lost.fill_null(False).arg_max() or 0
+        raise ValueError(
+            f"tags at row {start + row}: {column.name[4:]} value {column[row]} "
+            f"does not fit a BAM {kind}"
+        )
+    return values
+
+
 def buffers(frame: pl.DataFrame, start: int):
     """Copy only the selected Arrow ranges, including for sliced arrays."""
     columns = {}
     for column in frame:
         name = column.name
-        if column.null_count():
+        if name.startswith("tag_"):
+            column = _tag_values(column, start)
+        elif column.null_count():
             row = start + (column.is_null().arg_max() or 0)
             raise ValueError(f"{name} contains null at row {row}")
         if name == "record_id" or name.startswith("length_"):
             continue
         array = column.to_arrow()
-        if (
-            array.offset
-            or len(array.buffers()[1]) != (len(array) + (name != "flag")) * 8
-        ):
+        size = (len(array) + 1) * 8
+        if column.dtype.is_numeric():
+            size = len(array) * array.type.bit_width // 8
+        if array.offset or len(array.buffers()[1]) != size:
             array = pa.concat_arrays([array])
-        if name == "flag":
-            columns[name] = (b"", bytes(array.buffers()[1]))
-        else:
-            _, offsets, data = array.buffers()
-            columns[name] = (bytes(offsets), bytes(data))
+        valid, *offsets, data = array.buffers()
+        columns["tags" if name == "tags_other" else name] = (
+            None if valid is None else bytes(valid),
+            bytes(offsets[0]) if offsets else b"",
+            bytes(data or b""),
+        )
     return columns
 
 
@@ -119,9 +178,16 @@ def write_cbq(
 
     The frame needs contiguous String columns `sequence_1` to `sequence_N`
     (1–255 segments). Optional Binary `header_N` and `quality_N` groups must
-    cover every segment. UInt64 `flag` and Binary `tags` are optional.
-    `record_id` and `length_N` are accepted and regenerated. Other columns
-    and nulls are rejected.
+    cover every segment. UInt64 `flag` is optional. `record_id` and
+    `length_N` are accepted and regenerated. Other columns are rejected.
+
+    SAM/BAM tags come from `tag_XX` columns, where `XX` is the tag key:
+    String is stored as `Z`, integers as the smallest BAM integer type that
+    holds the value, and Float32 or Float64 as `f`. Values too large for
+    these types are rejected. A null leaves the tag out of that record; no
+    other column may contain nulls. An optional Binary `tags_other` or
+    `tags` column holds further tags as raw bytes.
+    A `tag_XX` column replaces that tag in the raw bytes, also when null.
 
     Sequences must be ASCII. Case is preserved, including lowercase
     (soft-masked) acgt.

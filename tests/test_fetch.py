@@ -15,7 +15,7 @@ def test_fetch(path):
     frame = bq.read_cbq(path)
     ids = [frame.height - 1, 0, frame.height // 2, 0, frame.height - 1]
     assert_frame_equal(bq.fetch_cbq(path, iter(ids)), frame[ids])
-    names = ["sequence_1", "tags", "length_1"]
+    names = ["sequence_1", "tags_other", "length_1"]
     assert_frame_equal(
         bq.fetch_cbq(path, pl.Series(ids, dtype=pl.UInt64), columns=names),
         frame[ids].select(names),
