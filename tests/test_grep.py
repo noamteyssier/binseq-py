@@ -376,3 +376,23 @@ def test_match_patterns_one_mismatch():
             match_patterns("seq", bad, max_mismatches=1)
     with pytest.raises(ValueError, match="0 or 1"):
         match_patterns("seq", ["ACGT"], max_mismatches=2)
+
+
+def test_large_batches_match_small_ones():
+    """Rust splits a batch into parallel chunks, so rows must stay aligned."""
+    seqs = scan_cbq("tests/data/subset.cbq").select("sequence_1").head(2500).collect()
+    column = "sequence_1"
+    exprs = [
+        grep(column, ["CGG", "ACG"]),
+        grep(column, ["CGG", "ACG"], how="any"),
+        grep(column, "CG[TA]"),
+        grep(column, "CGGTATTG", max_edits=2),
+        match_patterns(column, ["CGG", "ACG", "CGG"]).alias("exact"),
+        match_patterns(column, ["CGGTAT", "ACGCGG"], max_mismatches=1).alias("near"),
+    ]
+    for expr in exprs:
+        whole = seqs.select(expr)
+        parts = pl.concat([part.select(expr) for part in seqs.iter_slices(99)])
+        assert whole.equals(parts)
+        assert whole.to_series().n_unique() > 1
+        assert seqs.head(0).select(expr).height == 0

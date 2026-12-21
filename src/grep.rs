@@ -1,6 +1,7 @@
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use pyo3::types::PyBytes;
 use pyo3::{exceptions::PyValueError, prelude::*};
+use rayon::prelude::*;
 use regex::bytes::RegexSet;
 use sassy::{
     EncodedPatterns, Searcher,
@@ -8,6 +9,10 @@ use sassy::{
 };
 use seqhash::{SeqHash, SeqHashBuilder};
 use std::collections::HashMap;
+
+// Rows matched per rayon task. Polars can pass a whole decoded batch in one call, so
+// the split happens here. A multiple of 8 keeps each task on whole bitmap bytes.
+const CHUNK_ROWS: usize = 1024;
 
 enum Engine {
     Fixed(AhoCorasick),
@@ -164,59 +169,31 @@ impl Matcher {
             .collect();
         py.detach(|| {
             validate_columns(&columns, rows)?;
-            // Encoded patterns are shared. Each simultaneous batch owns its scratch space.
-            let mut searcher = match self.engine {
-                Engine::Fuzzy { max_n_frac, .. } => {
-                    Some(Searcher::new_fwd().with_max_n_frac(max_n_frac))
-                }
-                _ => None,
-            };
             let mut result = vec![0u8; rows.div_ceil(8)];
-            let mut seen = vec![usize::MAX; self.count];
-            for row in 0..rows {
-                let mut remaining = if any { 1 } else { self.count };
-                let mut hit = |id: usize| {
-                    if seen[id] != row {
-                        seen[id] = row;
-                        remaining -= 1;
-                    }
-                    remaining == 0
-                };
-                for &(offsets, values) in &columns {
-                    let seq = sequence(offsets, values, row)?;
-                    if seq.is_empty() {
-                        continue;
-                    }
-                    let matched = match &self.engine {
-                        Engine::Fixed(ac) if any => ac.is_match(seq),
-                        Engine::Fixed(ac) => ac
-                            .find_overlapping_iter(seq)
-                            .any(|m| hit(m.pattern().as_usize())),
-                        Engine::Regex(re) if any => re.is_match(seq),
-                        Engine::Regex(re) => re.matches(seq).iter().any(&mut hit),
-                        Engine::Fuzzy {
-                            encoded,
-                            edits,
-                            inexact,
-                            ..
-                        } => searcher
-                            .as_mut()
-                            .unwrap()
-                            .search_encoded_patterns(encoded, seq, *edits)
-                            .iter()
-                            .any(|m| (!inexact || m.cost != 0) && hit(m.pattern_idx)),
-                        Engine::Mismatch { .. } => {
-                            return Err(PyValueError::new_err(
-                                "grep does not support mismatch matching",
-                            ));
+            result
+                .par_chunks_mut(CHUNK_ROWS / 8)
+                .enumerate()
+                .try_for_each_init(
+                    // Encoded patterns are shared. Each task owns its scratch space.
+                    || {
+                        let searcher = match self.engine {
+                            Engine::Fuzzy { max_n_frac, .. } => {
+                                Some(Searcher::new_fwd().with_max_n_frac(max_n_frac))
+                            }
+                            _ => None,
+                        };
+                        (searcher, vec![usize::MAX; self.count])
+                    },
+                    |(searcher, seen), (chunk, bits)| {
+                        let start = chunk * CHUNK_ROWS;
+                        for row in start..rows.min(start + CHUNK_ROWS) {
+                            if self.matches(&columns, row, any, searcher, seen)? {
+                                bits[(row - start) / 8] |= 1 << (row % 8);
+                            }
                         }
-                    };
-                    if matched {
-                        result[row / 8] |= 1 << (row % 8);
-                        break;
-                    }
-                }
-            }
+                        Ok::<_, PyErr>(())
+                    },
+                )?;
             Ok(result)
         })
     }
@@ -239,42 +216,123 @@ impl Matcher {
             .collect();
         validate_columns(&columns, rows)?;
         py.detach(|| {
-            let mut offsets = Vec::with_capacity((rows + 1) * 8);
-            let mut values = Vec::new();
-            let mut seen = vec![usize::MAX; self.count];
-            let mut ids = Vec::new();
-            offsets.extend_from_slice(&0i64.to_ne_bytes());
-            for row in 0..rows {
-                ids.clear();
-                let mut push = |id: u32| {
-                    if seen[id as usize] != row {
-                        seen[id as usize] = row;
-                        ids.push(id);
-                    }
-                };
-                for &(starts, data) in &columns {
-                    let seq = sequence(starts, data, row)?;
-                    match &self.engine {
-                        Engine::Fixed(ac) => ac
-                            .find_overlapping_iter(seq)
-                            .for_each(|m| push(m.pattern().as_u32())),
-                        // Every window is queried; ambiguous windows are dropped.
-                        Engine::Mismatch { index, ids: lib } => {
-                            index.query_sliding_iter(seq).for_each(|(m, _)| {
-                                lib[m.parent_idx()].iter().copied().for_each(&mut push)
-                            })
+            let chunks: Vec<(Vec<usize>, Vec<u32>)> = (0..rows.div_ceil(CHUNK_ROWS))
+                .into_par_iter()
+                .map_init(
+                    || vec![usize::MAX; self.count],
+                    |seen, chunk| {
+                        let start = chunk * CHUNK_ROWS;
+                        let mut ends = Vec::with_capacity(CHUNK_ROWS);
+                        let mut ids = Vec::new();
+                        for row in start..rows.min(start + CHUNK_ROWS) {
+                            self.row_ids(&columns, row, seen, &mut ids)?;
+                            ends.push(ids.len());
                         }
-                        _ => unreachable!(),
-                    }
+                        Ok((ends, ids))
+                    },
+                )
+                .collect::<PyResult<_>>()?;
+            let mut offsets = Vec::with_capacity((rows + 1) * 8);
+            let mut values = Vec::with_capacity(chunks.iter().map(|(_, ids)| ids.len() * 4).sum());
+            offsets.extend_from_slice(&0i64.to_ne_bytes());
+            for (ends, ids) in chunks {
+                let base = values.len() / 4;
+                for end in ends {
+                    offsets.extend_from_slice(&((base + end) as i64).to_ne_bytes());
                 }
-                ids.sort_unstable();
-                for id in &ids {
+                for id in ids {
                     values.extend_from_slice(&id.to_ne_bytes());
                 }
-                offsets.extend_from_slice(&((values.len() / 4) as i64).to_ne_bytes());
             }
             Ok((offsets, values))
         })
+    }
+}
+
+impl Matcher {
+    // `seen` holds the last row that hit each pattern, so it needs no reset per row.
+    fn matches(
+        &self,
+        columns: &[(&[u8], &[u8])],
+        row: usize,
+        any: bool,
+        searcher: &mut Option<Searcher<Iupac>>,
+        seen: &mut [usize],
+    ) -> PyResult<bool> {
+        let mut remaining = if any { 1 } else { self.count };
+        let mut hit = |id: usize| {
+            if seen[id] != row {
+                seen[id] = row;
+                remaining -= 1;
+            }
+            remaining == 0
+        };
+        for &(offsets, values) in columns {
+            let seq = sequence(offsets, values, row)?;
+            if seq.is_empty() {
+                continue;
+            }
+            let matched = match &self.engine {
+                Engine::Fixed(ac) if any => ac.is_match(seq),
+                Engine::Fixed(ac) => ac
+                    .find_overlapping_iter(seq)
+                    .any(|m| hit(m.pattern().as_usize())),
+                Engine::Regex(re) if any => re.is_match(seq),
+                Engine::Regex(re) => re.matches(seq).iter().any(&mut hit),
+                Engine::Fuzzy {
+                    encoded,
+                    edits,
+                    inexact,
+                    ..
+                } => searcher
+                    .as_mut()
+                    .unwrap()
+                    .search_encoded_patterns(encoded, seq, *edits)
+                    .iter()
+                    .any(|m| (!inexact || m.cost != 0) && hit(m.pattern_idx)),
+                Engine::Mismatch { .. } => {
+                    return Err(PyValueError::new_err(
+                        "grep does not support mismatch matching",
+                    ));
+                }
+            };
+            if matched {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Append the row's distinct pattern IDs to `ids` in ascending order.
+    fn row_ids(
+        &self,
+        columns: &[(&[u8], &[u8])],
+        row: usize,
+        seen: &mut [usize],
+        ids: &mut Vec<u32>,
+    ) -> PyResult<()> {
+        let first = ids.len();
+        let mut push = |id: u32| {
+            if seen[id as usize] != row {
+                seen[id as usize] = row;
+                ids.push(id);
+            }
+        };
+        for &(starts, data) in columns {
+            let seq = sequence(starts, data, row)?;
+            match &self.engine {
+                Engine::Fixed(ac) => ac
+                    .find_overlapping_iter(seq)
+                    .for_each(|m| push(m.pattern().as_u32())),
+                // Every window is queried; ambiguous windows are dropped.
+                Engine::Mismatch { index, ids: lib } => index
+                    .query_sliding_iter(seq)
+                    .for_each(|(m, _)| lib[m.parent_idx()].iter().copied().for_each(&mut push)),
+                _ => unreachable!(),
+            }
+        }
+        ids[first..].sort_unstable();
+        Ok(())
     }
 }
 
