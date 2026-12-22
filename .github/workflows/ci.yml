@@ -41,7 +41,9 @@ jobs:
         if: matrix.python == '3.11'
         run: |
           cargo fmt --check
+          cargo fmt --check --manifest-path minibwa/Cargo.toml
           cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --manifest-path minibwa/Cargo.toml -- -D warnings
           uv run --no-sync ruff format --check
           uv run --no-sync ruff check
           uv run --no-sync ty check
@@ -53,5 +55,7 @@ jobs:
       - name: Test installed wheel
         run: |
           uv run --no-sync maturin build --release --locked -i python --out dist
+          uv run --no-sync maturin build --release --locked -i python --out dist -m minibwa/Cargo.toml
           uv pip install "${{ matrix.arrow }}" dist/*.whl
+          uv run --no-sync python -c "import binseq.minibwa"
           uv run --no-sync pytest tests

@@ -1,0 +1,17 @@
+[package]
+name = "binseq-minibwa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[lib]
+name = "binseq_minibwa"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The safe `minibwa` crate maps one pair per call, which loses batched seeding.
+minibwa-sys = "0.2"
+libc = "0.2"
+pyo3 = { version = "0.27", features = ["extension-module"] }
+rayon = "1"

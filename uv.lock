@@ -2,12 +2,23 @@ version = 1
 revision = 3
 requires-python = ">=3.11"
 
+[manifest]
+members = [
+    "binseq",
+    "binseq-minibwa",
+]
+
 [[package]]
 name = "binseq"
 source = { editable = "." }
 dependencies = [
     { name = "polars" },
     { name = "pyarrow" },
+]
+
+[package.optional-dependencies]
+minibwa = [
+    { name = "binseq-minibwa" },
 ]
 
 [package.dev-dependencies]
@@ -22,9 +33,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "binseq-minibwa", marker = "extra == 'minibwa'", editable = "minibwa" },
     { name = "polars", specifier = ">=2.2,<2.3" },
     { name = "pyarrow", specifier = ">=15.0.2,<27" },
 ]
+provides-extras = ["minibwa"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -35,6 +48,11 @@ dev = [
     { name = "ruff", specifier = "==0.11.9" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
+
+[[package]]
+name = "binseq-minibwa"
+version = "0.1.0"
+source = { editable = "minibwa" }
 
 [[package]]
 name = "colorama"

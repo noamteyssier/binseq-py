@@ -25,6 +25,10 @@ Sequence features:
 - `count_patterns` returns a lazy table of per-pattern record counts.
 - `base_composition` counts bases at each position of a sequence column.
 
+Mapping:
+
+- `binseq.minibwa` maps reads to a genome. It needs the `binseq[minibwa]` extra.
+
 Writing:
 
 - `write_cbq` writes a DataFrame.
