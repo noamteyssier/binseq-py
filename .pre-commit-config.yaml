@@ -16,6 +16,18 @@ repos:
         language: system
         types_or: [rust, toml]
         pass_filenames: false
+      - id: cargo-fmt-minibwa
+        name: cargo fmt (minibwa)
+        entry: cargo fmt --manifest-path minibwa/Cargo.toml -- --check
+        language: system
+        files: ^minibwa/.*\.rs$
+        pass_filenames: false
+      - id: cargo-clippy-minibwa
+        name: cargo clippy (minibwa)
+        entry: cargo clippy --manifest-path minibwa/Cargo.toml --all-targets -- -D warnings
+        language: system
+        files: ^minibwa/.*\.(rs|toml|lock)$
+        pass_filenames: false
       # --no-sync: don't rebuild the extension on every commit.
       - id: ruff-format
         name: ruff format

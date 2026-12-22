@@ -8,6 +8,9 @@ dynamic = ["version"]
 requires-python = ">=3.11"
 dependencies = ["polars>=2.2,<2.3", "pyarrow>=15.0.2,<27"]
 
+[project.optional-dependencies]
+minibwa = ["binseq-minibwa==0.1.0"]
+
 [tool.maturin]
 module-name = "binseq._native"
 # The sdist places the temporary Rust path dependency at its root under binseq/.
@@ -22,6 +25,16 @@ dev = [
     "ruff==0.11.9",
     "ty>=1.5.0",
 ]
+
+[tool.uv.workspace]
+members = ["minibwa"]
+
+[tool.uv.sources]
+binseq-minibwa = { workspace = true }
+
+# The stub of the optional extension, so types check without installing it.
+[tool.ty.environment]
+extra-paths = ["minibwa"]
 
 [tool.uv]
 # Rebuild the extension when Rust sources change.

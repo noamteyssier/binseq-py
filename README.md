@@ -9,6 +9,7 @@ distribution and import name `binseq` are provisional.
 - **Sequence features** compute GC content and literal hits over read
   windows, either as Polars expressions or during the scan.
 - **Grep** matches literal, regex and fuzzy IUPAC patterns across segments.
+- **Read mapping** aligns reads to a genome with minibwa, as an optional extra.
 - **Writers** save DataFrames or stream LazyFrames to CBQ v2.
 
 The reader supports CBQ v1 and v2. The writer produces v2, which needs
@@ -87,6 +88,32 @@ entries with zero hits. For per-sample counts, retain the sample column in
 `select` and group by both sample and pattern ID. For weighted counts,
 retain a weight column and use `.agg(pl.col("weight").sum())`.
 
+## Map reads to a genome
+
+The optional `binseq[minibwa]` extra maps reads with
+[minibwa](https://github.com/lh3/minibwa) inside a Polars query. Each record
+becomes one row with the primary alignment of each mate.
+
+```py
+from binseq.minibwa import Index
+
+index = Index.build("genome.fa")  # later: Index("genome.fa")
+coverage = (
+    reads.filter(binseq.grep("sequence_1", "ACGTAC"))
+    .select(index.map("sequence_1", "sequence_2"))
+    .unnest("alignment")
+    .filter(pl.col("mapq_1") >= 30, pl.col("proper_pair"))
+    .group_by("ref_1", pl.col("pos_1") // 1_000_000)
+    .len()
+    .collect(engine="streaming")
+)
+```
+
+Mapping is parallel and stays lazy, so only the reads that pass earlier filters
+are mapped. Set `insert_size` to your library's mean and standard deviation,
+since it is not estimated from the reads. Secondary and supplementary alignments
+and SAM output are not available.
+
 ## Development
 
 Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API
@@ -94,9 +121,10 @@ Development requires a sibling `../binseq` checkout of the Rust 0.12.0 API
 
 ```sh
 uv sync                        # build the extension and install dev tools
+uv sync --extra minibwa        # also build minibwa (needs a C compiler, libclang and zlib)
 uv run pytest -q
 uv run ruff check && uv run ruff format --check && uv run ty check
-uv run pdoc -d google binseq   # serve the docs at http://localhost:8080
+uv run pdoc -d google binseq binseq.minibwa  # serve the docs at http://localhost:8080
 ```
 
 uv rebuilds the extension when `Cargo.toml` or `src/` changes. After

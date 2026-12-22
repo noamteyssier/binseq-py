@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "binseq-minibwa"
+version = "0.1.0"
+description = "minibwa extension for binseq. Install it as binseq[minibwa]."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }]
